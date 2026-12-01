@@ -20,6 +20,9 @@ static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 #else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#if defined(_M_ARM64)
+#include <intrin.h>
+#endif
 #define LOCK() AcquireSRWLockExclusive(&g_lock)
 #define UNLOCK() ReleaseSRWLockExclusive(&g_lock)
 static SRWLOCK g_lock = SRWLOCK_INIT;
@@ -43,7 +46,12 @@ struct uairt_model {
 };
 
 static uint64_t now_ns(void) {
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(_M_ARM64)
+  /* The generic timer, as QueryPerformanceCounter reads it, but about 3 ns instead of about 45 ns per call. */
+  uint64_t ticks = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2)); /* CNTVCT_EL0 */
+  uint64_t freq = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 0));  /* CNTFRQ_EL0 */
+  return ticks / freq * 1000000000ull + ticks % freq * 1000000000ull / freq;
+#elif defined(_WIN32)
   LARGE_INTEGER freq, now;
   QueryPerformanceFrequency(&freq);
   QueryPerformanceCounter(&now);

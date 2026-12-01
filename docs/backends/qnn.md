@@ -52,6 +52,20 @@ Checked on a Qualcomm SM8850 board (Android 16, userdebug, HTP v81, QAIRT 2.46) 
 - a w8a8 YOLOX `.dlc` (exported with QAIRT 2.50) compiled on the device in about 0.5 s and ran in 8 ms, byte-identical to `qnn-net-run` with `--use_native_input_files --use_native_output_files`
   (without those flags `qnn-net-run` treats the raw input as float32 and the outputs differ).
 
+## Ubuntu boards
+
+Use `lib/aarch64-oe-linux-gcc11.2` for the libraries: in QAIRT 2.45 `aarch64-ubuntu-gcc9.4` has only the `V68` HTP stub, not the stubs
+for newer chips. On a stock Ubuntu 24.04 board, `libQnnSystem.so` from that folder also needs `libatomic.so.1` (package `libatomic1`), and the
+stub opens `libcdsprpc.so` while the board has only `libcdsprpc.so.1` (from `qcom-fastrpc1`); a symlink named `libcdsprpc.so` in a directory
+on `LD_LIBRARY_PATH` is enough.
+
+Checked on a Qualcomm QCS8275 board (Ubuntu 24.04, kernel 6.8.0-1089-qcom, HTP v75, QAIRT 2.45, plugin cross-built in an aarch64 Ubuntu 24.04
+WSL), with the w8a8 `fastsam_s` `.dlc` and one calibration image quantized to its uint8 input:
+- both outputs byte-identical to `qnn-net-run --use_native_input_files --use_native_output_files` from the same SDK, also with `--dmabuf`, `cache_dir` and `burst`;
+- median 13.3 ms per run at the default performance mode, 3.1 ms with `htp_performance_mode=burst` (1000 runs, min 3.05 ms, output unchanged at the end),
+  222 ms on `QnnCpu`; `--dmabuf` was no faster (13.4 ms);
+- load 2.1 s (the `.dlc` is composed on the device), 0.18 s from `cache_dir`.
+
 ## Check
 
 Set `UAIRT_QNN_TEST_DLC=/path/model.dlc` (or a `.bin` context binary), `UAIRT_QNN_TEST_BACKEND=cpu|htp`
