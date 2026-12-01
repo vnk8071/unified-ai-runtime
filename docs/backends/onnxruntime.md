@@ -66,6 +66,19 @@ takes 3.5 s, and a run takes 8.1 ms with identical detections (outputs differ fr
 providers copy through ordinary host memory; the standalone `tensorrt` backend with pinned buffers is faster still
 (6.4 ms for the same network, see `docs/backends/tensorrt.md`).
 
+Also verified on an RTX 5060 Ti (WSL2 Ubuntu 26.04) with `onnxruntime-gpu` 1.32.0 from pip, which is a CUDA 13 build (cuDNN 9 for CUDA 13 from pip) and whose
+TensorRT provider needs TensorRT 10 (`libnvinfer.so.10`; 10.16.1.11 from `tensorrt-cu13`): `ctest` passes with the plugin built against the 1.22 headers. A torchvision
+ResNet-18 with random weights (batch 1, FP32) against PyTorch on the CPU, `cpu_fallback=0` for the GPU providers, median of 200 runs:
+
+| `execution_provider` | max abs difference | median | load |
+|---|---|---|---|
+| `cpu` | 1.2e-6 | 3.42 ms | 0.17 s |
+| `cuda` (`ep_option.use_tf32=0`) | 1.4e-6 | 3.24 ms | 0.72 s |
+| `tensorrt` | 8.6e-4 | 0.88 ms | 6.9 s (engine build) |
+| `tensorrt`, `ep_option.trt_fp16_enable=1` | 3.8e-3 | 0.61 ms | 9.8 s (engine build) |
+
+The top-1 class is the same in every row. At batch 1 this small network gains little from the `cuda` provider; node placement was not logged in this run.
+
 ## Any other built-in provider (CoreML, QNN, OpenVINO, XNNPACK, ...)
 
 Any other `execution_provider` value goes to ONNX Runtime's generic call by name, with the `ep_option.<key>` settings as that

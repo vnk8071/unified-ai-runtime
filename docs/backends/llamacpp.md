@@ -181,6 +181,12 @@ first 105 characters equal. VRAM in use was 9.0 GB at `n_ctx=2048`, 9.9 GB at 81
 `OutOfMemory` ("cannot create a llama.cpp context"). `n_ctx` is a session option: `model.session({"n_ctx": "8192"})`, passed to
 `generate(..., session=)`, and is not accepted as an engine option.
 
+CUDA 13 on an RTX 5060 Ti 16 GB (Blackwell, WSL2 Ubuntu 26.04, gcc 15.2, CUDA 13.5 from NVIDIA's redistributable archives), built with
+`-DUAIRT_BUILD_LLAMACPP=ON -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DBUILD_SHARED_LIBS=ON`: `ctest` passes 16 of 16, including
+`llamacpp_vs_llama_completion` (CPU and 99 layers) with Qwen3-0.6B Q8_0 and `python_sessions`. Generating 200 tokens of "Write one sentence about the ocean."
+with `llm_generate`, load included, took 3.7 s on the CPU and 1.2 s with `device=CUDA0` (GPU memory 1.4 GB idle, 2.7 GB with the model, 81 % utilisation); the two
+texts differ by one newline after the first line. This run used llama.cpp 0.6.0 (`d812350`), not the `cd959ba` this repository pins.
+
 Vulkan on the same machine (`apt install libvulkan-dev glslc spirv-headers`; `-DGGML_VULKAN=ON`, no CUDA in that build): `ctest`
 passes (10 of 10), llama.cpp picks `Vulkan0 (NVIDIA GeForce RTX 3060 Laptop GPU)`. Qwen3-0.6B Q8_0 through the plugin generated about
 280 tokens/s with `device=Vulkan0` and about 31 tokens/s on the CPU, and greedy output equals the CPU's for both test prompts. Through
