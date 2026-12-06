@@ -45,6 +45,18 @@ def test_options_can_be_a_dict(model):
 
 
 @needs_plugin
+def test_a_list_option_sends_one_option_per_element(model, tmp_path):
+    a, b, wav = tmp_path / "a.png", tmp_path / "b.png", tmp_path / "clip.wav"
+    a.write_bytes(b"\x89PNG\r\n\x1a\n" + b"abcd")
+    b.write_bytes(b"\x89PNG\r\n\x1a\n" + b"xy")
+    wav.write_bytes(b"RIFF" + b"\x00" * 4 + b"WAVE")
+    text = model.complete("look", image=[str(a), str(b)], audio=str(wav))
+    assert text == ("model=fake-model;sys=;max=None;temp=None;top_p=None;seed=None;key=;prompt="
+                    "text:look|image:data:image/png;base64,len=12|image:data:image/png;base64,len=10|audio:wav,len=12")
+    assert model.complete("hi", image=[]) == "model=fake-model;sys=;max=None;temp=None;top_p=None;seed=None;key=;prompt=hi"
+
+
+@needs_plugin
 def test_non_ascii_text_round_trips(model):
     prompt = "say \"hi\"\n héllo ✓ \U0001F600"
     assert model.complete(prompt).endswith("prompt=" + prompt)

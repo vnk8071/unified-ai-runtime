@@ -143,13 +143,19 @@ def _token_array(tokens) -> np.ndarray:
 
 
 def _option_array(merged):
-    array = (_lib.Option * max(len(merged), 1))()
+    entries = []
+    for key, value in merged.items():
+        if isinstance(value, (list, tuple)):
+            entries.extend((key, item) for item in value)
+        else:
+            entries.append((key, value))
+    array = (_lib.Option * max(len(entries), 1))()
     keep = []
-    for i, (key, value) in enumerate(merged.items()):
+    for i, (key, value) in enumerate(entries):
         k, v = str(key).encode(), str(value).encode()
         keep.extend((k, v))
         array[i].key, array[i].value = k, v
-    return array, keep
+    return array, keep, len(entries)
 
 
 class Session:
@@ -160,9 +166,9 @@ class Session:
         model._ensure_open()
         merged = dict(options or {})
         merged.update(kwargs)
-        array, keep = _option_array(merged)
+        array, keep, count = _option_array(merged)
         handle = ctypes.c_void_p()
-        _check(_lib.session_create(model._handle, array, len(merged), ctypes.byref(handle)))
+        _check(_lib.session_create(model._handle, array, count, ctypes.byref(handle)))
         self._model = model
         self._handle = handle.value
         model._sessions.add(self)  # Model.close() closes its live sessions first
@@ -409,9 +415,11 @@ class Model:
                  on_text: Optional[Callable[[str], object]] = None, **kwargs) -> str:
         """The model's answer to `prompt` as text (backends llamacpp and llmserver; others raise Unsupported).
 
-        Options: max_tokens, temperature, top_p, seed, system. `on_text(piece)` is called with each piece of text as it
-        arrives; return a true value from it to stop early (the text so far is returned). An exception from `on_text`
-        stops the generation and is raised here. Each call is independent: there is no history between calls.
+        Options: max_tokens, temperature, top_p, seed, system. Multimodal models through llmserver also take `image`
+        (a file path, http(s) URL or data:image URI) and `audio` (a .wav or .mp3 file); a list sends several.
+        `on_text(piece)` is called with each piece of text as it arrives; return a true value from it to stop early
+        (the text so far is returned). An exception from `on_text` stops the generation and is raised here. Each call
+        is independent: there is no history between calls.
         """
         _need_complete()
         self._ensure_open()
@@ -421,7 +429,7 @@ class Model:
             raise InvalidArgument(1, "prompt is not valid Unicode (lone surrogate)") from None
         merged = dict(options or {})
         merged.update(kwargs)
-        array, keep = _option_array(merged)
+        array, keep, count = _option_array(merged)
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pieces: List[str] = []
         failure: List[BaseException] = []
@@ -439,7 +447,7 @@ class Model:
                 return 1
 
         callback = _lib.text_callback(deliver)  # kept alive until the call returns
-        _check(_lib.model_complete(self._handle, data, array, len(merged), callback, None))
+        _check(_lib.model_complete(self._handle, data, array, count, callback, None))
         if failure:
             raise failure[0]
         tail = decoder.decode(b"", final=True)
@@ -484,9 +492,9 @@ class Engine:
         ensure_backend(backend)
         merged = dict(options or {})
         merged.update(kwargs)
-        array, keep = _option_array(merged)
+        array, keep, count = _option_array(merged)
         handle = ctypes.c_void_p()
-        _check(_lib.engine_create(backend.encode(), array, len(merged), ctypes.byref(handle)))
+        _check(_lib.engine_create(backend.encode(), array, count, ctypes.byref(handle)))
         self._handle = handle.value
         self.backend = backend
 

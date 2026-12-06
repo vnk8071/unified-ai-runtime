@@ -18,7 +18,7 @@
 </p>
 <p align="center"><sub>Measured with <code>scripts/bench_model.py</code> on one machine and one model, each result checked against PyTorch; green is float32, amber is half precision. Reproduce it with <a href="examples/notebooks/uairt_macos.ipynb">the macOS notebook</a>.</sub></p>
 
-One C API to run compiled AI models on QNN (Qualcomm NPUs), ONNX Runtime, TFLite, CoreML, llama.cpp (GGUF language models), TensorRT (NVIDIA GPUs), OpenVINO (Intel), NCNN (CPU and Vulkan GPUs), MNN (Alibaba), Paddle Lite (Baidu), ExecuTorch (`.pte`), whisper.cpp (speech to text), and language model servers (Ollama, LM Studio, SGLang).
+One C API to run compiled AI models on QNN (Qualcomm NPUs), ONNX Runtime, TFLite, CoreML, llama.cpp (GGUF language models), TensorRT (NVIDIA GPUs), OpenVINO (Intel), NCNN (CPU and Vulkan GPUs), MNN (Alibaba), Paddle Lite (Baidu), ExecuTorch (`.pte`), whisper.cpp (speech to text), and language model servers and cloud APIs (Ollama, LM Studio, SGLang; OpenAI, Gemini, Anthropic and other OpenAI-compatible APIs).
 Write the application code once; choose the backend by name when you create an engine.
 
 ```c
@@ -218,7 +218,7 @@ flowchart TB
         subgraph lang["Language and speech models"]
             LCP["llamacpp"]
             WCP["whispercpp"]
-            SRV["llmserver<br/>Ollama, LM Studio, SGLang"]
+            SRV["llmserver<br/>Ollama, LM Studio, SGLang,<br/>cloud APIs"]
         end
         REF["reference<br/>builtin template"]
     end
@@ -266,7 +266,7 @@ Version 0.2.1, pre-1.0: the API and ABI may change. See [CHANGELOG.md](CHANGELOG
 | TFLite | `.tflite`; CPU kernels, optional QNN delegate | Qualcomm QCS6490 (CPU path only); identical to `tflite_bench`. On an Android SM8850 board a w8a8 YOLOX ran on the CPU and through the QNN delegate, but there was no TFLite reference tool there to compare with, and the delegate was slower than the CPU for that model |
 | CoreML | `.mlmodelc`, `.mlpackage`, `.mlmodel`; multi-array I/O, image inputs | Apple M5; identical to CoreML itself. On an iPhone 12 (iOS 18.1.1), linked statically into an app: a small model equals the Mac's result, and a YOLOv9t detector gives the Mac's detections (3.3 ms with the Neural Engine) |
 | llama.cpp | `.gguf`; sessions (tokenize, append, logits); text completion (`uairt_model_complete`); `device` picks a llama.cpp device (`CUDA0`, `Vulkan0`, `GPUOpenCL`, `HTP0`) | Apple M5 (Metal); Ubuntu 24.04 x86_64 RTX 3060 (CUDA and Vulkan); Windows 11 ARM64 Snapdragon X Elite (CPU, OpenCL on the Adreno GPU, Hexagon NPU as `HTP0`). `ctest` compares with llama.cpp's own greedy output; some GPU and NPU outputs differ from the CPU's after a few tokens (see [docs/backends/llamacpp.md](docs/backends/llamacpp.md)); an Android SM8850 board (CPU): text identical to `llama-completion` |
-| LLM servers | Ollama, LM Studio, SGLang through one `llmserver` backend (attach to a running server over HTTP; text in, streamed text out; no tensors or sessions) | macOS arm64 with Ollama only: output identical to a direct request to the server. LM Studio, SGLang and Modular MAX (`max serve`, via `base_url`) untested (see [docs/backends/llmserver.md](docs/backends/llmserver.md)) |
+| LLM servers and cloud APIs | Ollama, LM Studio, SGLang and cloud APIs (OpenAI, Groq, OpenRouter, DeepSeek, Mistral, Anthropic, Gemini) through one `llmserver` backend (attach to a running server or a cloud API over HTTP; text in, streamed text out; `image` and `audio` inputs for multimodal models; no tensors or sessions) | macOS arm64 with Ollama: output identical to a direct request. Google AI Studio (`gemini-2.5-flash`): text identical to a direct request, and image and audio input. The other cloud providers, LM Studio, SGLang and Modular MAX (`max serve`, via `base_url`) untested (see [docs/backends/llmserver.md](docs/backends/llmserver.md)) |
 | OpenVINO | IR (`.xml` + `.bin`) and `.onnx`, static shapes; any OpenVINO device | an Intel Core CPU, and an x64 build under emulation on a Snapdragon X Elite laptop (there is no Windows ARM64 OpenVINO); bit-identical to OpenVINO's Python API. GPU and NPU devices untested |
 | NCNN | `.param` + `.bin`, float32, static shapes; CPU and Vulkan | i9-9900K CPU and a GTX 1650 through Vulkan (matches NCNN's Python API); a Snapdragon X Elite laptop, CPU and Adreno GPU through Vulkan, same detections |
 | MNN | `.mnn` (from ONNX, TFLite or TorchScript with `mnnconvert`); host memory, static shapes; CPU, and Metal | Apple M5, CPU and Metal: identical to MNN's own Python API on three models and five option sets each; cross-compiled for Android with the NDK, **not run on a device**. OpenCL, Vulkan and CUDA untested |
@@ -467,7 +467,7 @@ Options: `n_gpu_layers` (default 99; `0` stays on the CPU) and `device` (one lla
 `build/llm_stream` is the same with sampling and streaming text (`libuairt_llm`, [docs/api.md](docs/api.md#generation-uairtuairt_llmh-libuairt_llm)):
 `build/llm_stream build/libuairt_backend_llamacpp.so model.gguf "The capital of France is" 40 0.8 40 0.95 7` (temperature, top-k, top-p, seed).
 
-### LLM servers (Ollama, LM Studio, SGLang)
+### LLM servers and cloud APIs
 
 Attaches to a server you have already started and gives you the same text API (`uairt_model_complete`) as llama.cpp. It needs libcurl and downloads no model.
 
@@ -476,6 +476,25 @@ cmake -S . -B build -DUAIRT_BUILD_LLMSERVER=ON && cmake --build build
 build/llm_complete build/libuairt_backend_llmserver.so ollama llama3.2:1b "Name three colors." max_tokens=64
 ```
 
+A cloud API is the same backend with `provider=<name>` (or `base_url` for a self-hosted OpenAI-compatible gateway); the key comes from
+the provider's environment variable (`GEMINI_API_KEY`, `OPENAI_API_KEY`, ...) or `api_key_env`, never from code. Requests leave the
+machine and are billed by the provider.
+
+```bash
+GEMINI_API_KEY=... build/llm_complete build/libuairt_backend_llmserver.so gemini gemini-2.5-flash "Name three colors." max_tokens=64
+build/llm_complete build/libuairt_backend_llmserver.so gemini gemini-2.5-flash "What is in this picture?" image=cat.jpg
+```
+
+The Python binding is the same call:
+
+```python
+import uairt
+uairt.load_backend_library("build-shared/libuairt_backend_llmserver.so")
+with uairt.Engine("llmserver", provider="gemini") as engine, engine.load_model("gemini-2.5-flash") as model:
+    print(model.complete("What is in these pictures?", image=["cat.jpg", "https://example.com/dog.png"]))
+```
+
+[examples/python/cloud_complete.py](examples/python/cloud_complete.py) is the runnable version, with streaming and audio.
 See [docs/backends/llmserver.md](docs/backends/llmserver.md).
 
 ### whisper.cpp (speech to text)
@@ -593,7 +612,8 @@ vendor SDK file is committed.
 Python (`bindings/python`), Rust (`bindings/rust`) and a header-only C++17 wrapper
 (`include/uairt/uairt.hpp`) are done, and run on Windows ARM64 too. Each has a `run_qnn` example, and Python also has
 `detect_tensorrt.py`. The Python binding has `AutoModel`, which picks the backend from the model file and device and finds
-backend plugins on its own (`uairt.AutoModel.from_file("model.dlc", device="npu")`). A wheel with the native library and the
+backend plugins on its own (`uairt.AutoModel.from_file("model.dlc", device="npu")`), and `Model.complete` takes `image` and `audio`
+(a list sends several) for multimodal models through `llmserver`. A wheel with the native library and the
 ONNX Runtime plugin is on PyPI (`pip install "uairt[onnxruntime]"`; see [docs/releasing.md](docs/releasing.md)). See
 [bindings/README.md](bindings/README.md) and [bindings/python/README.md](bindings/python/README.md).
 
