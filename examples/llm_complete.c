@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* usage: llm_complete <plugin> <llamacpp|ollama|lmstudio|sglang|http://host:port> <model.gguf or model name> "<prompt>" [key=value ...] */
+/* usage: llm_complete <plugin> <llamacpp|ollama|lmstudio|sglang|openai|groq|openrouter|deepseek|mistral|anthropic|gemini|http://host:port> <model.gguf or model name> "<prompt>" [key=value ...] [engine.key=value ...] */
 /* llamacpp loads the plugin libuairt_backend_llamacpp; the others need libuairt_backend_llmserver. */
-/* The key=value pairs are options of uairt_model_complete: max_tokens, temperature, top_p, seed, system. */
+/* The key=value pairs are options of uairt_model_complete: max_tokens, temperature, top_p, seed, system, image, audio. */
+/* engine.key=value sets an engine option, for example engine.api_key_env=GATEWAY_TOKEN or engine.check_model=0. */
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -15,23 +16,61 @@ static int print_piece(const char* text, size_t len, void* user_data) {
   return 0;
 }
 
+static bool is_provider(const char* name) {
+  static const char* const kNames[] = {"openai",  "groq", "openrouter", "deepseek",
+                                       "mistral", "anthropic", "gemini"};
+  for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); ++i) {
+    if (strcmp(name, kNames[i]) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 int main(int argc, char** argv) {
   if (argc < 5) {
-    fprintf(stderr, "usage: %s <plugin> <llamacpp|preset|base url> <model> <prompt> [key=value ...]\n", argv[0]);
+    fprintf(stderr, "usage: %s <plugin> <llamacpp|preset|provider|base url> <model> <prompt> [key=value ...] [engine.key=value ...]\n",
+            argv[0]);
     return 2;
   }
   bool local = strcmp(argv[2], "llamacpp") == 0;
-  uairt_option engine_option = {strncmp(argv[2], "http", 4) == 0 ? "base_url" : "preset", argv[2]};
+  const char* engine_key = NULL;
+  if (!local) {
+    if (strncmp(argv[2], "http", 4) == 0) {
+      engine_key = "base_url";
+    } else if (is_provider(argv[2])) {
+      engine_key = "provider";
+    } else {
+      engine_key = "preset";
+    }
+  }
+  uairt_option engine_options[8];
+  size_t num_engine_options = 0;
+  if (engine_key) {
+    engine_options[num_engine_options++] = (uairt_option){engine_key, argv[2]};
+  }
   uairt_option complete_options[16];
   size_t num_complete_options = 0;
-  for (int i = 5; i < argc && num_complete_options < 16; ++i) {
+  for (int i = 5; i < argc; ++i) {
     char* eq = strchr(argv[i], '=');
     if (!eq) {
       fprintf(stderr, "option '%s' is not key=value\n", argv[i]);
       return 2;
     }
     *eq = '\0';
-    complete_options[num_complete_options++] = (uairt_option){argv[i], eq + 1};
+    if (strncmp(argv[i], "engine.", 7) == 0) {
+      if (num_engine_options >= sizeof(engine_options) / sizeof(engine_options[0])) {
+        fprintf(stderr, "at most %zu engine.key=value options\n", sizeof(engine_options) / sizeof(engine_options[0]));
+        return 2;
+      }
+      engine_options[num_engine_options++] = (uairt_option){argv[i] + 7, eq + 1};
+    } else {
+      if (num_complete_options >= sizeof(complete_options) / sizeof(complete_options[0])) {
+        fprintf(stderr, "at most %zu key=value options\n", sizeof(complete_options) / sizeof(complete_options[0]));
+        return 2;
+      }
+      complete_options[num_complete_options++] = (uairt_option){argv[i], eq + 1};
+    }
   }
   uairt_engine* engine = NULL;
   uairt_model* model = NULL;
@@ -39,7 +78,7 @@ int main(int argc, char** argv) {
   uairt_status status = uairt_load_backend_library(argv[1]);
   if (status == UAIRT_OK) {
     status = local ? uairt_engine_create("llamacpp", NULL, 0, &engine)
-                   : uairt_engine_create("llmserver", &engine_option, 1, &engine);
+                   : uairt_engine_create("llmserver", engine_options, num_engine_options, &engine);
   }
   if (status == UAIRT_OK) {
     status = uairt_model_load(engine, &source, &model);

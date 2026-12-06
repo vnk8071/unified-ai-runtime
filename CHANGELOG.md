@@ -1,6 +1,25 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Changelog
 
+## Unreleased
+
+### Added (cloud APIs and multimodal input in `llmserver`)
+- `llmserver` engine option `provider` picks a cloud API that speaks the OpenAI chat completions API: `openai`, `groq`,
+  `openrouter`, `deepseek`, `mistral`, `anthropic` or `gemini`. Without a key option the key comes from the provider's usual
+  variable (`OPENAI_API_KEY`, `GEMINI_API_KEY`, ...). `base_url` may now end in `/v1` and overrides the provider's URL (a proxy or a
+  self-hosted gateway). The public ABI is unchanged: local and cloud models use the same `uairt_model_complete` call.
+- Engine options `api_key_env` (read the key from an environment variable) and `check_model=0` (skip the `/models` lookup; off by
+  default for `anthropic`).
+- Completion options `image` (a .png/.jpg/.jpeg/.webp/.gif file, an http(s) URL or a `data:image/` URI) and `audio` (a .wav or .mp3
+  file) send OpenAI content parts to vision and audio-input models. `examples/llm_complete.c` takes a provider name and
+  `engine.key=value` arguments.
+- Verified against Google AI Studio (`gemini-2.5-flash`): text identical to a direct request, image and audio input.
+
+### Changed
+- An API key is refused over `http://` unless the host is loopback, and a `base_url` with credentials is refused without echoing it.
+- HTTP 408 and 429 return `UAIRT_ERR_RUNTIME` instead of `UAIRT_ERR_INVALID_ARGUMENT`.
+- A listed model id `models/<name>` (Google) matches `<name>`, and errors wrapped in a JSON array are read.
+
 ## 0.2.1 (2026-11-14)
 
 ### Added (ONNX Runtime plugin devices and QNN on Windows ARM64)

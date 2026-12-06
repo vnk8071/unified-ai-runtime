@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * Language model server backend: attaches to a running server that speaks the OpenAI chat completions API (Ollama,
- * LM Studio, SGLang) over HTTP with libcurl. It never starts or installs a server. A model is a model name; it has no
- * tensors and no sessions, only the text API (uairt_model_complete).
+ * Language model server backend: attaches to a running server or a cloud endpoint (Ollama, LM Studio, SGLang, OpenAI,
+ * Groq, OpenRouter, DeepSeek, Mistral, a self-hosted gateway) that speaks the OpenAI chat completions API over HTTP
+ * with libcurl. The `provider` option names a cloud API; the `image` and `audio` options send media to multimodal
+ * models. It never starts or installs a server. A model is a model name; it has no tensors and no sessions, only the
+ * text API (uairt_model_complete).
  */
 #include <errno.h>
 #include <limits.h>
@@ -26,14 +28,19 @@
 #endif
 
 #define OPTION_PRESET "preset"
+#define OPTION_PROVIDER "provider"
 #define OPTION_BASE_URL "base_url"
 #define OPTION_API_KEY "api_key"
+#define OPTION_API_KEY_ENV "api_key_env"
+#define OPTION_CHECK_MODEL "check_model"
 #define OPTION_TIMEOUT "timeout_s"
 #define OPTION_MAX_TOKENS "max_tokens"
 #define OPTION_TEMPERATURE "temperature"
 #define OPTION_TOP_P "top_p"
 #define OPTION_SEED "seed"
 #define OPTION_SYSTEM "system"
+#define OPTION_IMAGE "image"
+#define OPTION_AUDIO "audio"
 
 #define URL_MAX 256
 #define KEY_MAX 256
@@ -44,6 +51,8 @@
 #define LINE_MAX_BYTES (8u << 20)
 #define ERROR_BODY_MAX (64u << 10)
 #define JSON_MAX_DEPTH 64
+#define MEDIA_MAX 16
+#define MEDIA_FILE_MAX (20u << 20)
 
 static const uairt_host_api* g_host;
 
@@ -61,10 +70,28 @@ static const preset_t kPresets[] = {
 };
 
 typedef struct {
+  const char* name;
+  const char* api_root;
+  const char* key_env;
+  bool check_model;
+} provider_t;
+
+static const provider_t kProviders[] = {
+    {"openai", "https://api.openai.com/v1", "OPENAI_API_KEY", true},
+    {"groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", true},
+    {"openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", true},
+    {"deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", true},
+    {"mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", true},
+    {"anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", false},
+    {"gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", true},
+};
+
+typedef struct {
   char preset[16];
-  char base_url[URL_MAX];
+  char api_root[URL_MAX];
   char api_key[KEY_MAX];
   long timeout_s;
+  bool check_model;
 } engine_t;
 
 typedef struct {
@@ -378,6 +405,10 @@ static bool value_is(cursor_t v, char first) {
 /* The text of an error reply: "error" as a string or as an object with "message", or a top-level "message". */
 static void error_text(const char* json, size_t len, buf_t* out) {
   cursor_t root = {json, json + len};
+  cursor_t first;
+  if (arr_at(root, 0, &first)) {
+    root = first; /* some providers wrap the error object in a single-element array */
+  }
   cursor_t v;
   if (obj_find(root, "error", &v)) {
     if (value_is(v, '"')) {
@@ -534,7 +565,10 @@ static uairt_status http_error_status(long code) {
   if (code == 404) {
     return UAIRT_ERR_NOT_FOUND;
   }
-  return code >= 500 ? UAIRT_ERR_RUNTIME : UAIRT_ERR_INVALID_ARGUMENT;
+  if (code == 408 || code == 429 || code >= 500) {
+    return UAIRT_ERR_RUNTIME;
+  }
+  return UAIRT_ERR_INVALID_ARGUMENT;
 }
 
 /*
@@ -543,7 +577,7 @@ static uairt_status http_error_status(long code) {
  */
 static uairt_status perform(const engine_t* engine, const char* path, const char* body, request_t* r) {
   char url[URL_MAX + 64];
-  snprintf(url, sizeof(url), "%s%s", engine->base_url, path);
+  snprintf(url, sizeof(url), "%s%s", engine->api_root, path);
   char errbuf[CURL_ERROR_SIZE] = "";
   CURL* curl = curl_easy_init();
   if (!curl) {
@@ -600,16 +634,16 @@ static uairt_status perform(const engine_t* engine, const char* path, const char
     if (r->body.len) {
       error_text(r->body.data, r->body.len, &text);
     }
-    fail("%s answered HTTP %ld%s%s", engine->base_url, r->http_code, text.len ? ": " : "", text.len ? text.data : "");
+    fail("%s answered HTTP %ld%s%s", engine->api_root, r->http_code, text.len ? ": " : "", text.len ? text.data : "");
     buf_free(&text);
     return http_error_status(r->http_code);
   }
   if (r->overflow) {
-    fail("reply from %s is larger than the backend accepts", engine->base_url);
+    fail("reply from %s is larger than the backend accepts", engine->api_root);
     return UAIRT_ERR_RUNTIME;
   }
   if (rc != CURLE_OK) {
-    fail("cannot reach %s: %s", engine->base_url, errbuf[0] ? errbuf : curl_easy_strerror(rc));
+    fail("cannot reach %s: %s", engine->api_root, errbuf[0] ? errbuf : curl_easy_strerror(rc));
     return UAIRT_ERR_IO;
   }
   return UAIRT_OK;
@@ -685,13 +719,130 @@ static bool parse_real(const char* text, double min, double max, bool min_open, 
   return true;
 }
 
+/* ASCII case-insensitive compare of exactly `n` bytes (strncasecmp is not portable to MSVC). */
+static bool ascii_ieq(const char* a, const char* b, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    char ca = a[i];
+    char cb = b[i];
+    if (ca >= 'A' && ca <= 'Z') {
+      ca = (char)(ca - 'A' + 'a');
+    }
+    if (cb >= 'A' && cb <= 'Z') {
+      cb = (char)(cb - 'A' + 'a');
+    }
+    if (ca != cb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* True if `host` is a dotted quad in 127/8: exactly four parts, each 1-3 digits and <= 255, the first 127. */
+static bool is_loopback_quad(const char* host, size_t len) {
+  int first = -1;
+  int value = 0;
+  int digits = 0;
+  int parts = 0;
+  for (size_t i = 0; i < len; ++i) {
+    char ch = host[i];
+    if (ch >= '0' && ch <= '9') {
+      if (digits == 3) {
+        return false;
+      }
+      value = value * 10 + (ch - '0');
+      ++digits;
+    } else if (ch == '.') {
+      if (digits == 0 || value > 255) {
+        return false;
+      }
+      if (parts == 0) {
+        first = value;
+      }
+      ++parts;
+      if (parts > 3) {
+        return false;
+      }
+      value = 0;
+      digits = 0;
+    } else {
+      return false;
+    }
+  }
+  if (digits == 0 || value > 255) {
+    return false;
+  }
+  if (parts == 0) {
+    first = value;
+  }
+  return parts + 1 == 4 && first == 127;
+}
+
+/* `url_after_scheme` starts at the text after "://". True if the host in its authority is loopback. */
+static bool is_loopback_host(const char* url_after_scheme) {
+  const char* slash = strchr(url_after_scheme, '/');
+  size_t len = slash ? (size_t)(slash - url_after_scheme) : strlen(url_after_scheme);
+  const char* host;
+  const char* host_end;
+  if (len && url_after_scheme[0] == '[') {
+    const char* close = memchr(url_after_scheme, ']', len);
+    if (!close) {
+      return false;
+    }
+    host = url_after_scheme + 1;
+    host_end = close;
+    const char* p = close + 1;
+    if (p < url_after_scheme + len) {
+      if (*p != ':') {
+        return false;
+      }
+      ++p;
+      if (p == url_after_scheme + len) {
+        return false;
+      }
+      for (; p < url_after_scheme + len; ++p) {
+        if (*p < '0' || *p > '9') {
+          return false;
+        }
+      }
+    }
+    return host_end - host == 3 && host[0] == ':' && host[1] == ':' && host[2] == '1';
+  }
+  const char* colon = memchr(url_after_scheme, ':', len);
+  host = url_after_scheme;
+  host_end = colon ? colon : url_after_scheme + len;
+  if (colon) {
+    const char* p = colon + 1;
+    if (p == url_after_scheme + len) {
+      return false;
+    }
+    for (; p < url_after_scheme + len; ++p) {
+      if (*p < '0' || *p > '9') {
+        return false;
+      }
+    }
+  }
+  size_t host_len = (size_t)(host_end - host);
+  if (host_len == 0) {
+    return false;
+  }
+  if (host_len == 9 && ascii_ieq(host, "localhost", 9)) {
+    return true;
+  }
+  return is_loopback_quad(host, host_len);
+}
+
 static uairt_status create_engine(const uairt_option* options, size_t num_options, void** out_engine) {
   engine_t* engine = calloc(1, sizeof(*engine));
   if (!engine) {
     return UAIRT_ERR_OUT_OF_MEMORY;
   }
   engine->timeout_s = DEFAULT_TIMEOUT_S;
+  engine->check_model = true;
   const char* preset_url = NULL;
+  const provider_t* provider = NULL;
+  bool has_api_key = false;
+  bool has_api_key_env = false;
+  bool has_check_model = false;
   for (size_t i = 0; i < num_options; ++i) {
     const char* key = options[i].key;
     const char* value = options[i].value ? options[i].value : "";
@@ -707,27 +858,94 @@ static uairt_status create_engine(const uairt_option* options, size_t num_option
         free(engine);
         return UAIRT_ERR_INVALID_ARGUMENT;
       }
+    } else if (strcmp(key, OPTION_PROVIDER) == 0) {
+      for (size_t p = 0; p < sizeof(kProviders) / sizeof(kProviders[0]); ++p) {
+        if (strcmp(value, kProviders[p].name) == 0) {
+          provider = &kProviders[p];
+        }
+      }
+      if (!provider) {
+        fail("%s must be one of openai, groq, openrouter, deepseek, mistral, anthropic or gemini, got '%s'",
+             OPTION_PROVIDER, value);
+        free(engine);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
     } else if (strcmp(key, OPTION_BASE_URL) == 0) {
       size_t n = strlen(value);
       while (n && value[n - 1] == '/') {
         --n;
       }
+      if (strchr(value, '@')) {
+        fail("base_url must not contain credentials; use api_key or api_key_env");
+        free(engine);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
       bool http = strncmp(value, "http://", 7) == 0 || strncmp(value, "https://", 8) == 0;
-      if (!http || n >= sizeof(engine->base_url) || n <= (value[4] == 's' ? 8u : 7u)) {
-        fail("%s must be an http:// or https:// URL of at most %d characters, got '%s'", OPTION_BASE_URL, URL_MAX - 1,
+      size_t scheme_len = http ? (value[4] == 's' ? 8u : 7u) : 0u;
+      if (http && n >= 3 && value[n - 1] == '1' && value[n - 2] == 'v' && value[n - 3] == '/' &&
+          n - 3 > scheme_len) {
+        n -= 3;
+        while (n && value[n - 1] == '/') {
+          --n;
+        }
+      }
+      if (!http || n + 3 >= sizeof(engine->api_root) || n <= scheme_len || (http && value[scheme_len] == '/')) {
+        fail("%s must be an http:// or https:// URL of at most %d characters, got '%s'", OPTION_BASE_URL, URL_MAX - 4,
              value);
         free(engine);
         return UAIRT_ERR_INVALID_ARGUMENT;
       }
-      memcpy(engine->base_url, value, n);
-      engine->base_url[n] = '\0';
+      memcpy(engine->api_root, value, n);
+      memcpy(engine->api_root + n, "/v1", 3);
+      engine->api_root[n + 3] = '\0';
     } else if (strcmp(key, OPTION_API_KEY) == 0) {
+      has_api_key = true;
       if (strlen(value) >= sizeof(engine->api_key) || strpbrk(value, "\r\n")) {
         fail("%s must be a single line of at most %d characters", OPTION_API_KEY, KEY_MAX - 1);
         free(engine);
         return UAIRT_ERR_INVALID_ARGUMENT;
       }
       snprintf(engine->api_key, sizeof(engine->api_key), "%s", value);
+    } else if (strcmp(key, OPTION_API_KEY_ENV) == 0) {
+      has_api_key_env = true;
+      size_t name_len = strlen(value);
+      bool valid_name = name_len >= 1 && name_len <= 127;
+      if (valid_name) {
+        char first = value[0];
+        valid_name = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_';
+        for (size_t k = 1; valid_name && k < name_len; ++k) {
+          char ch = value[k];
+          valid_name = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
+        }
+      }
+      if (!valid_name) {
+        fail("%s must be an environment variable name, got '%s'", OPTION_API_KEY_ENV, value);
+        free(engine);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+      const char* env_value = getenv(value);
+      if (!env_value || !env_value[0]) {
+        fail("environment variable %s is not set or empty", value);
+        free(engine);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+      if (strlen(env_value) >= sizeof(engine->api_key) || strpbrk(env_value, "\r\n")) {
+        fail("the value of %s must be a single line of at most %d characters", value, KEY_MAX - 1);
+        free(engine);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+      snprintf(engine->api_key, sizeof(engine->api_key), "%s", env_value);
+    } else if (strcmp(key, OPTION_CHECK_MODEL) == 0) {
+      has_check_model = true;
+      if (strcmp(value, "0") == 0) {
+        engine->check_model = false;
+      } else if (strcmp(value, "1") == 0) {
+        engine->check_model = true;
+      } else {
+        fail("%s must be 0 or 1, got '%s'", OPTION_CHECK_MODEL, value);
+        free(engine);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
     } else if (strcmp(key, OPTION_TIMEOUT) == 0) {
       if (!parse_long(value, 1, 86400, &engine->timeout_s)) {
         fail("%s must be an integer from 1 to 86400, got '%s'", OPTION_TIMEOUT, value);
@@ -740,13 +958,59 @@ static uairt_status create_engine(const uairt_option* options, size_t num_option
       return UAIRT_ERR_INVALID_ARGUMENT;
     }
   }
-  if (!engine->base_url[0]) {
-    if (!preset_url) {
-      fail("set the engine option %s (ollama, lmstudio or sglang) or %s", OPTION_PRESET, OPTION_BASE_URL);
+  if (provider && preset_url) {
+    fail("set %s (a local server) or %s (a cloud API), not both", OPTION_PRESET, OPTION_PROVIDER);
+    free(engine);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  if (has_api_key && has_api_key_env) {
+    fail("set %s or %s, not both", OPTION_API_KEY, OPTION_API_KEY_ENV);
+    free(engine);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  if (provider && !has_api_key && !has_api_key_env) {
+    const char* env_value = getenv(provider->key_env);
+    if (!env_value || !env_value[0]) {
+      fail("provider %s needs an API key: set %s or the api_key / api_key_env option", provider->name,
+           provider->key_env);
       free(engine);
       return UAIRT_ERR_INVALID_ARGUMENT;
     }
-    snprintf(engine->base_url, sizeof(engine->base_url), "%s", preset_url);
+    if (strlen(env_value) >= sizeof(engine->api_key) || strpbrk(env_value, "\r\n")) {
+      fail("the value of %s must be a single line of at most %d characters", provider->key_env, KEY_MAX - 1);
+      free(engine);
+      return UAIRT_ERR_INVALID_ARGUMENT;
+    }
+    snprintf(engine->api_key, sizeof(engine->api_key), "%s", env_value);
+  }
+  if (!has_check_model && provider) {
+    engine->check_model = provider->check_model;
+  }
+  if (!engine->api_root[0]) {
+    if (provider) {
+      snprintf(engine->api_root, sizeof(engine->api_root), "%s", provider->api_root);
+    } else if (preset_url) {
+      snprintf(engine->api_root, sizeof(engine->api_root), "%s/v1", preset_url);
+    } else {
+      fail("set the engine option %s (ollama, lmstudio or sglang), %s (a cloud API) or %s", OPTION_PRESET, OPTION_PROVIDER,
+           OPTION_BASE_URL);
+      free(engine);
+      return UAIRT_ERR_INVALID_ARGUMENT;
+    }
+  }
+  size_t scheme_len = engine->api_root[4] == 's' ? 8u : 7u;
+  const char* authority = engine->api_root + scheme_len;
+  const char* slash = strchr(authority, '/');
+  size_t authority_len = slash ? (size_t)(slash - authority) : strlen(authority);
+  if (memchr(authority, '@', authority_len)) {
+    fail("base_url must not contain credentials; use api_key or api_key_env");
+    free(engine);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  if (engine->api_key[0] && engine->api_root[4] != 's' && !is_loopback_host(authority)) {
+    fail("refusing to send an API key over http:// to a non-loopback host; use https://");
+    free(engine);
+    return UAIRT_ERR_INVALID_ARGUMENT;
   }
   ensure_curl();
   *out_engine = engine;
@@ -765,6 +1029,11 @@ static bool is_latest_of(const char* listed, const char* name) {
   return strncmp(listed, name, n) == 0 && strcmp(listed + n, ":latest") == 0;
 }
 
+/* Google lists "models/gemini-2.5-flash" and accepts "gemini-2.5-flash". */
+static bool is_models_prefixed(const char* listed, const char* name) {
+  return strncmp(listed, "models/", 7) == 0 && strcmp(listed + 7, name) == 0;
+}
+
 static uairt_status load_model(void* engine_handle, const uairt_model_source* source, void** out_model) {
   const engine_t* engine = engine_handle;
   if (!source->path) {
@@ -776,8 +1045,19 @@ static uairt_status load_model(void* engine_handle, const uairt_model_source* so
     return UAIRT_ERR_INVALID_ARGUMENT;
   }
 
+  if (!engine->check_model) {
+    model_t* model = calloc(1, sizeof(*model));
+    if (!model) {
+      return UAIRT_ERR_OUT_OF_MEMORY;
+    }
+    model->engine = engine;
+    snprintf(model->name, sizeof(model->name), "%s", source->path);
+    *out_model = model;
+    return UAIRT_OK;
+  }
+
   request_t r = {.body_max = MODELS_BODY_MAX};
-  uairt_status status = perform(engine, "/v1/models", NULL, &r);
+  uairt_status status = perform(engine, "/models", NULL, &r);
   if (status != UAIRT_OK) {
     request_free(&r);
     return status;
@@ -793,16 +1073,17 @@ static uairt_status load_model(void* engine_handle, const uairt_model_source* so
       skip_ws(&id);
       parse_string(&id, &name);
     }
-    listed = name.data && (strcmp(name.data, source->path) == 0 || is_latest_of(name.data, source->path));
+    listed = name.data && (strcmp(name.data, source->path) == 0 || is_latest_of(name.data, source->path) ||
+                           is_models_prefixed(name.data, source->path));
     buf_free(&name);
   }
   request_free(&r);
   if (!parsed && !listed) {
-    fail("%s/v1/models did not return a model list; is it an OpenAI-compatible server?", engine->base_url);
+    fail("%s/models did not return a model list; is it an OpenAI-compatible server?", engine->api_root);
     return UAIRT_ERR_INCOMPATIBLE_MODEL;
   }
   if (!listed) {
-    fail("the server at %s does not list a model named '%s'", engine->base_url, source->path);
+    fail("the server at %s does not list a model named '%s'", engine->api_root, source->path);
     return UAIRT_ERR_NOT_FOUND;
   }
 
@@ -872,6 +1153,219 @@ static bool json_string(buf_t* out, const char* text) {
   return buf_puts(out, "\"");
 }
 
+/* Reads `path` fully into `out` (capped at MEDIA_FILE_MAX), setting the error on failure. */
+static uairt_status read_file(const char* path, buf_t* out) {
+  FILE* file = fopen(path, "rb");
+  if (!file) {
+    fail("cannot open '%s'", path);
+    return UAIRT_ERR_NOT_FOUND;
+  }
+  char chunk[8192];
+  size_t total = 0;
+  for (;;) {
+    size_t n = fread(chunk, 1, sizeof(chunk), file);
+    if (n == 0) {
+      if (ferror(file)) {
+        fail("cannot read '%s'", path);
+        fclose(file);
+        return UAIRT_ERR_IO;
+      }
+      break;
+    }
+    if (total + n > MEDIA_FILE_MAX) {
+      fclose(file);
+      fail("'%s' is larger than %u MiB", path, MEDIA_FILE_MAX >> 20);
+      return UAIRT_ERR_INVALID_ARGUMENT;
+    }
+    if (!buf_append(out, chunk, n)) {
+      fclose(file);
+      return UAIRT_ERR_OUT_OF_MEMORY;
+    }
+    total += n;
+  }
+  fclose(file);
+  if (out->len == 0) {
+    fail("'%s' is empty", path);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  return UAIRT_OK;
+}
+
+/* Appends the standard base64 of `data` (with `=` padding, no line breaks). */
+static bool base64_append(buf_t* out, const unsigned char* data, size_t n) {
+  static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  if (n > (SIZE_MAX - 2) / 3) {
+    return false;
+  }
+  size_t out_len = ((n + 2) / 3) * 4;
+  if (out_len > SIZE_MAX - out->len - 1) {
+    return false;
+  }
+  if (out->len + out_len + 1 > out->cap) {
+    size_t cap = out->cap ? out->cap : 256;
+    while (cap < out->len + out_len + 1) {
+      if (cap > SIZE_MAX / 2) {
+        return false;
+      }
+      cap *= 2;
+    }
+    char* grown = realloc(out->data, cap);
+    if (!grown) {
+      return false;
+    }
+    out->data = grown;
+    out->cap = cap;
+  }
+  char* dst = out->data + out->len;
+  size_t i = 0;
+  while (i + 2 < n) {
+    unsigned long v = ((unsigned long)data[i] << 16) | ((unsigned long)data[i + 1] << 8) | (unsigned long)data[i + 2];
+    dst[0] = kAlphabet[(v >> 18) & 63];
+    dst[1] = kAlphabet[(v >> 12) & 63];
+    dst[2] = kAlphabet[(v >> 6) & 63];
+    dst[3] = kAlphabet[v & 63];
+    dst += 4;
+    i += 3;
+  }
+  if (i + 1 == n) {
+    unsigned long v = (unsigned long)data[i] << 16;
+    dst[0] = kAlphabet[(v >> 18) & 63];
+    dst[1] = kAlphabet[(v >> 12) & 63];
+    dst[2] = '=';
+    dst[3] = '=';
+    dst += 4;
+  } else if (i + 2 == n) {
+    unsigned long v = ((unsigned long)data[i] << 16) | ((unsigned long)data[i + 1] << 8);
+    dst[0] = kAlphabet[(v >> 18) & 63];
+    dst[1] = kAlphabet[(v >> 12) & 63];
+    dst[2] = kAlphabet[(v >> 6) & 63];
+    dst[3] = '=';
+    dst += 4;
+  }
+  out->len += out_len;
+  out->data[out->len] = '\0';
+  return true;
+}
+
+/* The MIME type of an image file from its extension, or NULL. ASCII case-insensitive. */
+static const char* image_mime(const char* value) {
+  const char* dot = strrchr(value, '.');
+  if (!dot) {
+    return NULL;
+  }
+  const char* ext = dot + 1;
+  if (ascii_ieq(ext, "png", 3) && ext[3] == '\0') {
+    return "image/png";
+  }
+  if (ascii_ieq(ext, "jpg", 3) && ext[3] == '\0') {
+    return "image/jpeg";
+  }
+  if (ascii_ieq(ext, "jpeg", 4) && ext[4] == '\0') {
+    return "image/jpeg";
+  }
+  if (ascii_ieq(ext, "webp", 4) && ext[4] == '\0') {
+    return "image/webp";
+  }
+  if (ascii_ieq(ext, "gif", 3) && ext[3] == '\0') {
+    return "image/gif";
+  }
+  return NULL;
+}
+
+/* The audio format ("wav" or "mp3") from a file extension, or NULL. */
+static const char* audio_format(const char* value) {
+  const char* dot = strrchr(value, '.');
+  if (!dot) {
+    return NULL;
+  }
+  const char* ext = dot + 1;
+  if (ascii_ieq(ext, "wav", 3) && ext[3] == '\0') {
+    return "wav";
+  }
+  if (ascii_ieq(ext, "mp3", 3) && ext[3] == '\0') {
+    return "mp3";
+  }
+  return NULL;
+}
+
+/* Appends an image_url content part carrying `url` verbatim. */
+static uairt_status append_image_url(buf_t* body, const char* url) {
+  bool ok = buf_puts(body, "{\"type\":\"image_url\",\"image_url\":{\"url\":") && json_string(body, url) &&
+            buf_puts(body, "}}");
+  return ok ? UAIRT_OK : UAIRT_ERR_OUT_OF_MEMORY;
+}
+
+/* Appends an image content part for `value` (an http(s) URL, a data:image/ URI, or a local file). */
+static uairt_status append_image(buf_t* body, const char* value) {
+  if (strncmp(value, "http://", 7) == 0 || strncmp(value, "https://", 8) == 0) {
+    if (strpbrk(value, "\r\n") || strlen(value) > 8192) {
+      fail("image URL must be a single line of at most 8192 characters");
+      return UAIRT_ERR_INVALID_ARGUMENT;
+    }
+    return append_image_url(body, value);
+  }
+  if (strncmp(value, "data:image/", 11) == 0 && strstr(value, ";base64,")) {
+    if (strpbrk(value, "\r\n") || strlen(value) > (64u << 20)) {
+      fail("image data URI must be a single line of at most 64 MiB");
+      return UAIRT_ERR_INVALID_ARGUMENT;
+    }
+    return append_image_url(body, value);
+  }
+  const char* mime = image_mime(value);
+  if (!mime) {
+    fail("image '%s': use a .png, .jpg, .jpeg, .webp or .gif file, an http(s) URL or a data:image/ URI", value);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  buf_t file = {0};
+  uairt_status status = read_file(value, &file);
+  if (status != UAIRT_OK) {
+    buf_free(&file);
+    return status;
+  }
+  buf_t encoded = {0};
+  bool ok = buf_puts(&encoded, "data:") && buf_puts(&encoded, mime) && buf_puts(&encoded, ";base64,") &&
+            base64_append(&encoded, (const unsigned char*)file.data, file.len);
+  buf_free(&file);
+  if (!ok) {
+    buf_free(&encoded);
+    return UAIRT_ERR_OUT_OF_MEMORY;
+  }
+  status = append_image_url(body, encoded.data);
+  buf_free(&encoded);
+  return status;
+}
+
+/* Appends an input_audio content part for a local .wav or .mp3 file. */
+static uairt_status append_audio(buf_t* body, const char* value) {
+  const char* format = audio_format(value);
+  if (!format) {
+    fail("audio '%s': use a .wav or .mp3 file", value);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  buf_t file = {0};
+  uairt_status status = read_file(value, &file);
+  if (status != UAIRT_OK) {
+    buf_free(&file);
+    return status;
+  }
+  buf_t encoded = {0};
+  bool ok = base64_append(&encoded, (const unsigned char*)file.data, file.len);
+  buf_free(&file);
+  if (!ok) {
+    buf_free(&encoded);
+    return UAIRT_ERR_OUT_OF_MEMORY;
+  }
+  ok = buf_puts(body, "{\"type\":\"input_audio\",\"input_audio\":{\"data\":") && json_string(body, encoded.data) &&
+       buf_puts(body, ",\"format\":") && json_string(body, format) && buf_puts(body, "}}");
+  buf_free(&encoded);
+  return ok ? UAIRT_OK : UAIRT_ERR_OUT_OF_MEMORY;
+}
+
+typedef struct {
+  int kind; /* 0 image, 1 audio */
+  const char* value;
+} media_t;
+
 static uairt_status complete(
     void* handle,
     const char* prompt,
@@ -886,6 +1380,8 @@ static uairt_status complete(
   long max_tokens = 0;
   long seed = 0;
   bool has_seed = false;
+  media_t media[MEDIA_MAX];
+  size_t n_media = 0;
   for (size_t i = 0; i < num_options; ++i) {
     const char* key = options[i].key;
     const char* value = options[i].value ? options[i].value : "";
@@ -901,6 +1397,18 @@ static uairt_status complete(
       ok = parse_real(value, 0.0, 2.0, false, &temperature);
     } else if (strcmp(key, OPTION_TOP_P) == 0) {
       ok = parse_real(value, 0.0, 1.0, true, &top_p);
+    } else if (strcmp(key, OPTION_IMAGE) == 0 || strcmp(key, OPTION_AUDIO) == 0) {
+      if (n_media >= MEDIA_MAX) {
+        fail("at most %d image and audio options per call", MEDIA_MAX);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+      if (!value[0]) {
+        fail("%s must not be empty", key);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+      media[n_media].kind = strcmp(key, OPTION_AUDIO) == 0 ? 1 : 0;
+      media[n_media].value = value;
+      ++n_media;
     } else {
       fail("unknown option '%s'", key);
       return UAIRT_ERR_INVALID_ARGUMENT;
@@ -932,15 +1440,33 @@ static uairt_status complete(
   if (ok && system && *system) {
     ok = buf_puts(&body, "{\"role\":\"system\",\"content\":") && json_string(&body, system) && buf_puts(&body, "},");
   }
-  ok = ok && buf_puts(&body, "{\"role\":\"user\",\"content\":") && json_string(&body, prompt) &&
-       buf_puts(&body, "}]}");
+  ok = ok && buf_puts(&body, "{\"role\":\"user\",\"content\":");
+  uairt_status media_status = UAIRT_OK;
+  if (ok) {
+    if (n_media) {
+      ok = buf_puts(&body, "[{\"type\":\"text\",\"text\":") && json_string(&body, prompt) && buf_puts(&body, "}");
+      for (size_t i = 0; ok && i < n_media; ++i) {
+        ok = buf_puts(&body, ",");
+        if (ok) {
+          media_status = media[i].kind ? append_audio(&body, media[i].value) : append_image(&body, media[i].value);
+          if (media_status != UAIRT_OK) {
+            ok = false;
+          }
+        }
+      }
+      ok = ok && buf_puts(&body, "]");
+    } else {
+      ok = json_string(&body, prompt);
+    }
+  }
+  ok = ok && buf_puts(&body, "}]}");
   if (!ok) {
     buf_free(&body);
-    return UAIRT_ERR_OUT_OF_MEMORY;
+    return media_status != UAIRT_OK ? media_status : UAIRT_ERR_OUT_OF_MEMORY;
   }
 
   request_t r = {.stream = true, .body_max = ERROR_BODY_MAX, .callback = callback, .user_data = user_data};
-  uairt_status status = perform(model->engine, "/v1/chat/completions", body.data, &r);
+  uairt_status status = perform(model->engine, "/chat/completions", body.data, &r);
   if (status == UAIRT_OK && r.stream_error.len) {
     fail("the server reported an error: %s", r.stream_error.data);
     status = UAIRT_ERR_RUNTIME;

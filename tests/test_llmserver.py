@@ -5,16 +5,38 @@
 usage: test_llmserver.py <test_llmserver> <llmserver plugin> [reference plugin]
 
 The fake server answers GET /v1/models and POST /v1/chat/completions (server-sent events). The reply to a prompt echoes
-what the server received (model, options, key, prompt) so the C test can check the request without a real model. This
-verifies the backend against the API as documented, not against Ollama, LM Studio or SGLang themselves.
+what the server received (model, options, key, prompt and media parts) so the C test can check the request without a real
+model. It writes fixture media files into a temporary directory and passes that directory, plus a server URL ending in
+/v1, to the C test. This verifies the backend against the API as documented, not against Ollama, LM Studio or SGLang
+themselves.
 """
+import base64
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MODELS = ["fake-model", "gone", "tagged:latest"]
+MODELS = ["fake-model", "gone", "tagged:latest", "openai/gpt-4.1-mini", "auto", "models/gemini-test"]
+
+
+def describe(part):
+    """Renders one content part so the C test can check what the backend sent."""
+    kind = part.get("type")
+    if kind == "text":
+        return "text:" + part["text"]
+    if kind == "image_url":
+        url = part["image_url"]["url"]
+        if url.startswith("http"):
+            return "image:" + url
+        prefix, data = url.split(",", 1)
+        return "image:" + prefix + ",len=%d" % len(base64.b64decode(data, validate=True))
+    if kind == "input_audio":
+        audio = part["input_audio"]
+        return "audio:%s,len=%d" % (audio["format"], len(base64.b64decode(audio["data"], validate=True)))
+    raise ValueError("unexpected content part: %r" % (part,))
 
 
 def make_handler(required_key):
@@ -59,12 +81,25 @@ def make_handler(required_key):
                 self._json(404, {"error": "no such path"})
                 return
             messages = body["messages"]
-            prompt = messages[-1]["content"]
+            content = messages[-1]["content"]
+            if isinstance(content, list):
+                prompt = "|".join(describe(part) for part in content)
+            else:
+                prompt = content
             if body["model"] == "gone":
                 self._json(404, {"error": {"message": "model 'gone' not found"}})
                 return
             if prompt == "__error500__":
                 self._json(500, {"error": {"message": "boom"}})
+                return
+            if prompt == "__ratelimit__":
+                self._json(429, {"error": {"message": "slow down"}})
+                return
+            if prompt == "__timeout408__":
+                self._json(408, {"error": {"message": "request timeout"}})
+                return
+            if prompt == "__array_error__":
+                self._json(400, [{"error": {"code": 400, "message": "array style error", "status": "INVALID_ARGUMENT"}}])
                 return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -104,15 +139,27 @@ def serve(required_key):
     return server
 
 
+def write_fixtures(directory):
+    """Writes the media files the C test sends; the bytes are known sizes the test checks."""
+    with open(os.path.join(directory, "img.png"), "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x00")
+    with open(os.path.join(directory, "clip.wav"), "wb") as f:
+        f.write(b"RIFF" + b"\x00\x00\x00\x00" + b"WAVE")
+    with open(os.path.join(directory, "notes.txt"), "wb") as f:
+        f.write(b"not an image\n")
+
+
 def main():
     exe, plugin = sys.argv[1], sys.argv[2]
     reference = sys.argv[3] if len(sys.argv) > 3 else ""
     plain, keyed = serve(None), serve("secret")
-    result = subprocess.run([
-        exe, plugin, reference or "-",
-        "http://127.0.0.1:%d" % plain.server_address[1],
-        "http://127.0.0.1:%d" % keyed.server_address[1],
-    ])
+    plain_url = "http://127.0.0.1:%d" % plain.server_address[1]
+    keyed_url = "http://127.0.0.1:%d" % keyed.server_address[1]
+    with tempfile.TemporaryDirectory() as fixtures:
+        write_fixtures(fixtures)
+        result = subprocess.run([
+            exe, plugin, reference or "-", plain_url, keyed_url, plain_url + "/v1", fixtures,
+        ])
     plain.shutdown()
     keyed.shutdown()
     return result.returncode

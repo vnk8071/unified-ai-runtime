@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* usage: test_llmserver <plugin> <reference plugin or -> <base url> <base url of a server that needs the key "secret"> */
+/* usage: test_llmserver <plugin> <reference plugin or -> <url> <keyed url> <url ending in /v1> <fixture dir> */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +39,32 @@ static int collect(const char* text, size_t len, void* user_data) {
   }
   ++c->pieces;
   return c->stop_after && c->pieces >= c->stop_after;
+}
+
+static void set_env(const char* name, const char* value) {
+#if defined(_WIN32)
+  _putenv_s(name, value ? value : "");
+#else
+  if (value) {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
+
+/* A copy of the variable's value for restoring it later; NULL when it was unset. */
+static char* env_copy(const char* name) {
+  const char* value = getenv(name);
+  if (!value) {
+    return NULL;
+  }
+  size_t n = strlen(value);
+  char* copy = malloc(n + 1);
+  if (copy) {
+    memcpy(copy, value, n + 1);
+  }
+  return copy;
 }
 
 static uairt_engine* make_engine(const char* url, const uairt_option* extra, size_t n_extra) {
@@ -78,6 +108,71 @@ static void test_engine_options(void) {
   CHECK(engine_status(unknown, 2) == UAIRT_ERR_INVALID_ARGUMENT);
   uairt_option good[] = {{"preset", "lmstudio"}};
   CHECK(engine_status(good, 1) == UAIRT_OK);
+
+  /* api_key_env takes a variable name, not the key itself. */
+  char* saved_key = env_copy("UAIRT_TEST_LLM_KEY");
+  uairt_option bad_env_digit[] = {{"preset", "ollama"}, {"api_key_env", "1BAD"}};
+  CHECK(engine_status(bad_env_digit, 2) == UAIRT_ERR_INVALID_ARGUMENT);
+  uairt_option bad_env_empty[] = {{"preset", "ollama"}, {"api_key_env", ""}};
+  CHECK(engine_status(bad_env_empty, 2) == UAIRT_ERR_INVALID_ARGUMENT);
+  uairt_option bad_env_dash[] = {{"preset", "ollama"}, {"api_key_env", "A-B"}};
+  CHECK(engine_status(bad_env_dash, 2) == UAIRT_ERR_INVALID_ARGUMENT);
+  set_env("UAIRT_TEST_LLM_KEY", NULL);
+  uairt_option unset_env[] = {{"preset", "ollama"}, {"api_key_env", "UAIRT_TEST_LLM_KEY"}};
+  CHECK(engine_status(unset_env, 2) == UAIRT_ERR_INVALID_ARGUMENT);
+  set_env("UAIRT_TEST_LLM_KEY", "value");
+  uairt_option both_keys[] = {{"preset", "ollama"}, {"api_key", "x"}, {"api_key_env", "UAIRT_TEST_LLM_KEY"}};
+  CHECK(engine_status(both_keys, 3) == UAIRT_ERR_INVALID_ARGUMENT);
+  set_env("UAIRT_TEST_LLM_KEY", saved_key);
+  free(saved_key);
+
+  /* check_model is only 0 or 1. */
+  uairt_option bad_check[] = {{"preset", "ollama"}, {"check_model", "yes"}};
+  CHECK(engine_status(bad_check, 2) == UAIRT_ERR_INVALID_ARGUMENT);
+
+  /* A key over http:// may only go to a loopback host. */
+  const char* non_loopback[] = {"http://example.com", "http://127.0.0.1.example.com", "http://127.1",
+                                "http://localhost.example.com", "http://0x7f.0.0.1"};
+  for (size_t i = 0; i < sizeof(non_loopback) / sizeof(non_loopback[0]); ++i) {
+    uairt_option opts[] = {{"base_url", non_loopback[i]}, {"api_key", "k"}};
+    CHECK(engine_status(opts, 2) == UAIRT_ERR_INVALID_ARGUMENT);
+  }
+  const char* loopback[] = {"http://localhost:1", "http://LOCALHOST:1", "http://127.0.0.2:1", "http://[::1]:1",
+                            "https://example.com"};
+  for (size_t i = 0; i < sizeof(loopback) / sizeof(loopback[0]); ++i) {
+    uairt_option opts[] = {{"base_url", loopback[i]}, {"api_key", "k"}};
+    CHECK(engine_status(opts, 2) == UAIRT_OK);
+  }
+  uairt_option preset_key[] = {{"preset", "ollama"}, {"api_key", "k"}};
+  CHECK(engine_status(preset_key, 2) == UAIRT_OK);
+
+  /* Credentials in the URL are rejected and never echoed. */
+  uairt_option cred_url[] = {{"base_url", "http://user:hunter2@127.0.0.1:1"}};
+  CHECK(engine_status(cred_url, 1) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(strstr(uairt_last_error(), "hunter2") == NULL);
+  uairt_option cred_ftp[] = {{"base_url", "ftp://user:hunter2@host"}};
+  CHECK(engine_status(cred_ftp, 1) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(strstr(uairt_last_error(), "hunter2") == NULL);
+
+  /* Cloud providers. */
+  char* saved_openai = env_copy("OPENAI_API_KEY");
+  set_env("OPENAI_API_KEY", "sk-test-SECRET");
+  uairt_option prov_openai[] = {{"provider", "openai"}};
+  CHECK(engine_status(prov_openai, 1) == UAIRT_OK);
+  set_env("OPENAI_API_KEY", NULL);
+  CHECK(engine_status(prov_openai, 1) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(strstr(uairt_last_error(), "OPENAI_API_KEY") != NULL);
+  CHECK(strstr(uairt_last_error(), "sk-test-SECRET") == NULL);
+  uairt_option prov_bad[] = {{"provider", "nope"}};
+  CHECK(engine_status(prov_bad, 1) == UAIRT_ERR_INVALID_ARGUMENT);
+  uairt_option prov_preset[] = {{"provider", "openai"}, {"preset", "ollama"}};
+  CHECK(engine_status(prov_preset, 2) == UAIRT_ERR_INVALID_ARGUMENT);
+  uairt_option prov_anthropic[] = {{"provider", "anthropic"}, {"api_key", "sk-test-SECRET"}};
+  CHECK(engine_status(prov_anthropic, 2) == UAIRT_OK);
+  uairt_option prov_gemini[] = {{"provider", "gemini"}, {"api_key", "sk-test-SECRET"}};
+  CHECK(engine_status(prov_gemini, 2) == UAIRT_OK);
+  set_env("OPENAI_API_KEY", saved_openai);
+  free(saved_openai);
 }
 
 static void test_load(const char* url, const char* keyed_url) {
@@ -100,7 +195,39 @@ static void test_load(const char* url, const char* keyed_url) {
     CHECK(uairt_model_tokenize(model, "a", 1, 0, NULL, 0, &count) == UAIRT_ERR_UNSUPPORTED);
     uairt_model_destroy(model);
   }
+
+  /* Gateway-style model ids contain a slash; gateways can also use a name like "auto". */
+  CHECK(load(engine, "openai/gpt-4.1-mini", &model) == UAIRT_OK);
+  if (model) {
+    uairt_model_destroy(model);
+  }
+  CHECK(load(engine, "auto", &model) == UAIRT_OK);
+  if (model) {
+    uairt_model_destroy(model);
+  }
+
+  /* Google lists "models/<name>" and accepts "<name>"; both must match. */
+  CHECK(load(engine, "gemini-test", &model) == UAIRT_OK);
+  if (model) {
+    uairt_model_destroy(model);
+  }
+  CHECK(load(engine, "models/gemini-test", &model) == UAIRT_OK);
+  if (model) {
+    uairt_model_destroy(model);
+  }
   uairt_engine_destroy(engine);
+
+  /* check_model=0 trusts the given name without asking /v1/models. */
+  uairt_option no_check[] = {{"check_model", "0"}};
+  uairt_engine* skip = make_engine(url, no_check, 1);
+  CHECK(load(skip, "not-listed", &model) == UAIRT_OK);
+  if (model) {
+    collector_t skip_out = {0};
+    CHECK(uairt_model_complete(model, "hi", NULL, 0, collect, &skip_out) == UAIRT_OK);
+    CHECK(strncmp(skip_out.text, "model=not-listed;", 17) == 0);
+    uairt_model_destroy(model);
+  }
+  uairt_engine_destroy(skip);
 
   /* SGLang serves one model, which it also answers to as "default". */
   uairt_option options[] = {{"base_url", url}, {"preset", "sglang"}};
@@ -123,7 +250,68 @@ static void test_load(const char* url, const char* keyed_url) {
   uairt_engine_destroy(keyless);
 }
 
-static void test_complete(const char* url, const char* keyed_url) {
+static void test_multimodal(uairt_model* model, const char* dir) {
+  char img[1024];
+  char wav[1024];
+  char txt[1024];
+  char missing[1024];
+  snprintf(img, sizeof(img), "%s/img.png", dir);
+  snprintf(wav, sizeof(wav), "%s/clip.wav", dir);
+  snprintf(txt, sizeof(txt), "%s/notes.txt", dir);
+  snprintf(missing, sizeof(missing), "%s/missing.png", dir);
+
+  collector_t out;
+
+  /* A local image becomes a data: URI; a 12-byte file encodes to a known length. */
+  uairt_option image_file[] = {{"image", img}};
+  memset(&out, 0, sizeof(out));
+  CHECK(uairt_model_complete(model, "look", image_file, 1, collect, &out) == UAIRT_OK);
+  CHECK(strstr(out.text, "text:look|image:data:image/png;base64,len=12") != NULL);
+
+  /* An http(s) image URL is sent as is. */
+  uairt_option image_url[] = {{"image", "https://example.com/cat.jpg"}};
+  memset(&out, 0, sizeof(out));
+  CHECK(uairt_model_complete(model, "look", image_url, 1, collect, &out) == UAIRT_OK);
+  CHECK(strstr(out.text, "text:look|image:https://example.com/cat.jpg") != NULL);
+
+  /* A data:image/ URI passes through untouched. */
+  uairt_option image_data[] = {{"image", "data:image/gif;base64,R0lGODlh"}};
+  memset(&out, 0, sizeof(out));
+  CHECK(uairt_model_complete(model, "look", image_data, 1, collect, &out) == UAIRT_OK);
+  CHECK(strstr(out.text, "text:look|image:data:image/gif;base64,len=6") != NULL);
+
+  /* Audio is base64 data plus a format. */
+  uairt_option audio_file[] = {{"audio", wav}};
+  memset(&out, 0, sizeof(out));
+  CHECK(uairt_model_complete(model, "look", audio_file, 1, collect, &out) == UAIRT_OK);
+  CHECK(strstr(out.text, "text:look|audio:wav,len=12") != NULL);
+
+  /* The parts keep the option order. */
+  uairt_option both[] = {{"image", img}, {"audio", wav}};
+  memset(&out, 0, sizeof(out));
+  CHECK(uairt_model_complete(model, "look", both, 2, collect, &out) == UAIRT_OK);
+  CHECK(strstr(out.text, "text:look|image:data:image/png;base64,len=12|audio:wav,len=12") != NULL);
+
+  /* Errors happen before any request is made. */
+  uairt_option bad_image[] = {{"image", txt}};
+  CHECK(uairt_model_complete(model, "look", bad_image, 1, collect, &out) == UAIRT_ERR_INVALID_ARGUMENT);
+  uairt_option missing_image[] = {{"image", missing}};
+  CHECK(uairt_model_complete(model, "look", missing_image, 1, collect, &out) == UAIRT_ERR_NOT_FOUND);
+  uairt_option bad_audio[] = {{"audio", "https://x/a.wav"}};
+  CHECK(uairt_model_complete(model, "look", bad_audio, 1, collect, &out) != UAIRT_OK);
+  uairt_option empty_image[] = {{"image", ""}};
+  CHECK(uairt_model_complete(model, "look", empty_image, 1, collect, &out) == UAIRT_ERR_INVALID_ARGUMENT);
+
+  uairt_option many[17];
+  for (size_t i = 0; i < sizeof(many) / sizeof(many[0]); ++i) {
+    many[i].key = "image";
+    many[i].value = "https://example.com/x.jpg";
+  }
+  CHECK(uairt_model_complete(model, "look", many, sizeof(many) / sizeof(many[0]), collect, &out) ==
+        UAIRT_ERR_INVALID_ARGUMENT);
+}
+
+static void test_complete(const char* url, const char* keyed_url, const char* url_v1, const char* fixture_dir) {
   uairt_engine* engine = make_engine(url, NULL, 0);
   uairt_model* model = NULL;
   CHECK(load(engine, "fake-model", &model) == UAIRT_OK);
@@ -164,6 +352,21 @@ static void test_complete(const char* url, const char* keyed_url) {
   CHECK(strstr(uairt_last_error(), "out of memory") != NULL);
   CHECK(strcmp(out.text, "partial") == 0);
 
+  /* A 429 is a runtime error, not a bad request. */
+  memset(&out, 0, sizeof(out));
+  CHECK(uairt_model_complete(model, "__ratelimit__", NULL, 0, collect, &out) == UAIRT_ERR_RUNTIME);
+  CHECK(strstr(uairt_last_error(), "429") != NULL);
+
+  /* A 408 is a runtime error too. */
+  memset(&out, 0, sizeof(out));
+  CHECK(uairt_model_complete(model, "__timeout408__", NULL, 0, collect, &out) == UAIRT_ERR_RUNTIME);
+  CHECK(strstr(uairt_last_error(), "408") != NULL);
+
+  /* An array-wrapped error body is read too. */
+  memset(&out, 0, sizeof(out));
+  CHECK(uairt_model_complete(model, "__array_error__", NULL, 0, collect, &out) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(strstr(uairt_last_error(), "array style error") != NULL);
+
   uairt_option zero_tokens[] = {{"max_tokens", "0"}};
   uairt_option hot[] = {{"temperature", "3"}};
   uairt_option bad_number[] = {{"temperature", "1e"}};
@@ -177,6 +380,10 @@ static void test_complete(const char* url, const char* keyed_url) {
   }
   CHECK(uairt_model_complete(model, NULL, NULL, 0, collect, &out) == UAIRT_ERR_INVALID_ARGUMENT);
   CHECK(uairt_model_complete(model, "hi", NULL, 0, NULL, &out) == UAIRT_ERR_INVALID_ARGUMENT);
+
+  /* Images and audio. */
+  test_multimodal(model, fixture_dir);
+
   uairt_model_destroy(model);
 
   CHECK(load(engine, "gone", &model) == UAIRT_OK);
@@ -185,6 +392,48 @@ static void test_complete(const char* url, const char* keyed_url) {
     uairt_model_destroy(model);
   }
   uairt_engine_destroy(engine);
+
+  /* A base_url that already ends in /v1 must not become /v1/v1. */
+  uairt_engine* v1 = make_engine(url_v1, NULL, 0);
+  uairt_model* v1_model = NULL;
+  CHECK(load(v1, "fake-model", &v1_model) == UAIRT_OK);
+  if (v1_model) {
+    memset(&out, 0, sizeof(out));
+    CHECK(uairt_model_complete(v1_model, "hi", NULL, 0, collect, &out) == UAIRT_OK);
+    CHECK(strcmp(out.text, "model=fake-model;sys=;max=None;temp=None;top_p=None;seed=None;key=;prompt=hi") == 0);
+    uairt_model_destroy(v1_model);
+  }
+  uairt_engine_destroy(v1);
+
+  /* A provider root overridden by base_url still works; its key goes over loopback http. */
+  uairt_option override[] = {{"provider", "openai"}, {"base_url", url}, {"api_key", "k"}};
+  uairt_engine* prov = NULL;
+  CHECK(uairt_engine_create("llmserver", override, 3, &prov) == UAIRT_OK);
+  if (prov) {
+    CHECK(load(prov, "fake-model", &model) == UAIRT_OK);
+    if (model) {
+      memset(&out, 0, sizeof(out));
+      CHECK(uairt_model_complete(model, "hi", NULL, 0, collect, &out) == UAIRT_OK);
+      uairt_model_destroy(model);
+    }
+    uairt_engine_destroy(prov);
+  }
+
+  /* The key can also come from an environment variable. */
+  char* saved_key = env_copy("UAIRT_TEST_LLM_KEY");
+  set_env("UAIRT_TEST_LLM_KEY", "secret");
+  uairt_option env_key[] = {{"api_key_env", "UAIRT_TEST_LLM_KEY"}};
+  uairt_engine* keyed_env = make_engine(keyed_url, env_key, 1);
+  CHECK(load(keyed_env, "fake-model", &model) == UAIRT_OK);
+  if (model) {
+    memset(&out, 0, sizeof(out));
+    CHECK(uairt_model_complete(model, "hi", NULL, 0, collect, &out) == UAIRT_OK);
+    CHECK(strstr(out.text, ";key=secret;") != NULL);
+    uairt_model_destroy(model);
+  }
+  uairt_engine_destroy(keyed_env);
+  set_env("UAIRT_TEST_LLM_KEY", saved_key);
+  free(saved_key);
 
   uairt_option key[] = {{"api_key", "secret"}};
   uairt_engine* keyed = make_engine(keyed_url, key, 1);
@@ -216,8 +465,9 @@ static void test_unsupported_backend(const char* reference) {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 5) {
-    fprintf(stderr, "usage: %s <plugin> <reference plugin or -> <url> <keyed url>\n", argv[0]);
+  if (argc != 7) {
+    fprintf(stderr, "usage: %s <plugin> <reference plugin or -> <url> <keyed url> <url ending in /v1> <fixture dir>\n",
+            argv[0]);
     return 2;
   }
   if (uairt_load_backend_library(argv[1]) != UAIRT_OK) {
@@ -226,7 +476,7 @@ int main(int argc, char** argv) {
   }
   test_engine_options();
   test_load(argv[3], argv[4]);
-  test_complete(argv[3], argv[4]);
+  test_complete(argv[3], argv[4], argv[5], argv[6]);
   test_unsupported_backend(argv[2]);
   if (g_failures) {
     fprintf(stderr, "%d check(s) failed\n", g_failures);

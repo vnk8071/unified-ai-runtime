@@ -291,6 +291,10 @@ only when `struct_size` covers it, so older plugins still load. `llamacpp` provi
 never starts or installs one. It uses libcurl and a small JSON reader in the plugin. Models are names on the server, so the
 "verify against the vendor tool" step compares with a direct request to the same server, not with a device run.
 
+Cloud APIs use the same backend: `llmserver` takes a `provider` (or a `base_url`) and a key, and multimodal input travels as
+`image`/`audio` options of `uairt_model_complete`, so the public ABI did not change. An application picks local or cloud by engine
+options alone. Verification for a cloud model is a direct request to the same endpoint, not a device run.
+
 ## Not in v1
 
 Asynchronous execution, dynamic shapes, per-channel quantization, profiling hooks,
