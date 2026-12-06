@@ -166,6 +166,29 @@ static void test_run_stats(void) {
   uairt_engine_destroy(engine);
 }
 
+static void test_embed_unsupported(void) {
+  uairt_engine* engine = NULL;
+  CHECK(uairt_engine_create("reference", NULL, 0, &engine) == UAIRT_OK);
+  if (!engine) {
+    return;
+  }
+  uairt_model_source source = {.struct_size = sizeof(source), .path = "unused"};
+  uairt_model* model = NULL;
+  CHECK(uairt_model_load(engine, &source, &model) == UAIRT_OK);
+  if (!model) {
+    uairt_engine_destroy(engine);
+    return;
+  }
+  size_t count = 0;
+  CHECK(uairt_model_embed(model, "hi", NULL, 0, NULL, 0, &count) == UAIRT_ERR_UNSUPPORTED);
+  CHECK(strstr(uairt_last_error(), "reference") != NULL);
+  CHECK(uairt_model_embed(NULL, "hi", NULL, 0, NULL, 0, &count) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(uairt_model_embed(model, NULL, NULL, 0, NULL, 0, &count) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(uairt_model_embed(model, "hi", NULL, 0, NULL, 4, &count) == UAIRT_ERR_INVALID_ARGUMENT);
+  uairt_model_destroy(model);
+  uairt_engine_destroy(engine);
+}
+
 int main(int argc, char** argv) {
   CHECK(strcmp(uairt_version_string(), UAIRT_VERSION_STRING) == 0);
   CHECK(strcmp(uairt_status_string(UAIRT_ERR_NOT_FOUND), "not found") == 0);
@@ -189,6 +212,7 @@ int main(int argc, char** argv) {
   test_buffers();
   run_roundtrip("reference");
   test_run_stats();
+  test_embed_unsupported();
 
   if (argc > 1) {
     CHECK(uairt_load_backend_library(argv[1]) == UAIRT_OK);

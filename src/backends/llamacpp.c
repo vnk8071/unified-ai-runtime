@@ -5,14 +5,18 @@
  */
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <llama.h>
+#include <mtmd-helper.h>
+#include <mtmd.h>
 #include <uairt/uairt_backend.h>
 
 #include "common.h"
@@ -26,7 +30,9 @@
 
 #define OPTION_N_GPU_LAYERS "n_gpu_layers"
 #define OPTION_DEVICE "device"
+#define OPTION_MMPROJ "mmproj"
 #define DEVICE_NAME_MAX 64
+#define MMPROJ_PATH_MAX 4096
 
 static const uairt_host_api* g_host;
 
@@ -35,6 +41,7 @@ static const uairt_host_api* g_host;
 typedef struct {
   int n_gpu_layers;
   char device[DEVICE_NAME_MAX]; /* empty: llama.cpp uses every device it finds */
+  char* mmproj;                 /* malloc'd, NULL when no projector is configured */
 } engine_t;
 
 typedef struct {
@@ -42,6 +49,7 @@ typedef struct {
   const struct llama_vocab* vocab;
   int32_t n_vocab;
   int32_t n_ctx_train;
+  mtmd_context* mtmd; /* NULL when the engine has no mmproj */
 } model_t;
 
 static void log_errors_only(enum ggml_log_level level, const char* text, void* user_data) {
@@ -53,6 +61,7 @@ static void log_errors_only(enum ggml_log_level level, const char* text, void* u
 
 static void init_llama(void) {
   llama_log_set(log_errors_only, NULL);
+  mtmd_helper_log_set(log_errors_only, NULL);
   llama_backend_init();
 }
 
@@ -92,6 +101,20 @@ static uairt_status create_engine(const uairt_option* options, size_t num_option
       memcpy(engine->device, value, strlen(value) + 1);
       continue;
     }
+    if (strcmp(options[i].key, OPTION_MMPROJ) == 0) {
+      if (!*value || strlen(value) >= MMPROJ_PATH_MAX) {
+        fail("%s must be a path of 1 to %d characters", OPTION_MMPROJ, MMPROJ_PATH_MAX - 1);
+        free(engine);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+      engine->mmproj = malloc(strlen(value) + 1);
+      if (!engine->mmproj) {
+        free(engine);
+        return UAIRT_ERR_OUT_OF_MEMORY;
+      }
+      memcpy(engine->mmproj, value, strlen(value) + 1);
+      continue;
+    }
     if (strcmp(options[i].key, OPTION_N_GPU_LAYERS) != 0) {
       fail("unknown option '%s'", options[i].key);
       free(engine);
@@ -113,7 +136,35 @@ static uairt_status create_engine(const uairt_option* options, size_t num_option
 }
 
 static void destroy_engine(void* engine) {
-  free(engine);
+  engine_t* e = engine;
+  free(e->mmproj);
+  free(e);
+}
+
+/* Returns OK when `path` exists and is a regular file; else sets the error and returns a status. */
+static uairt_status check_regular_file(const char* path, const char* not_found) {
+#if defined(_WIN32)
+  struct _stat st;
+  if (_stat(path, &st) != 0) {
+    fail(not_found, path);
+    return UAIRT_ERR_IO;
+  }
+  if ((st.st_mode & _S_IFMT) != _S_IFREG) {
+    fail("'%s' is not a regular file", path);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+#else
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    fail(not_found, path);
+    return UAIRT_ERR_IO;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    fail("'%s' is not a regular file", path);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+#endif
+  return UAIRT_OK;
 }
 
 static uairt_status load_model(void* engine_handle, const uairt_model_source* source, void** out_model) {
@@ -154,12 +205,45 @@ static uairt_status load_model(void* engine_handle, const uairt_model_source* so
   model->vocab = llama_model_get_vocab(model->model);
   model->n_vocab = llama_vocab_n_tokens(model->vocab);
   model->n_ctx_train = llama_model_n_ctx_train(model->model);
+  if (engine->mmproj) {
+    uairt_status mstatus = check_regular_file(engine->mmproj, "cannot open mmproj '%s'");
+    if (mstatus != UAIRT_OK) {
+      llama_model_free(model->model);
+      free(model);
+      return mstatus;
+    }
+    FILE* proj = fopen(engine->mmproj, "rb");
+    if (!proj) {
+      fail("cannot open mmproj '%s'", engine->mmproj);
+      llama_model_free(model->model);
+      free(model);
+      return UAIRT_ERR_IO;
+    }
+    fclose(proj);
+    struct mtmd_context_params mp = mtmd_context_params_default();
+    mp.use_gpu = engine->n_gpu_layers > 0;
+    mp.print_timings = false;
+    mp.warmup = false;
+    if (engine->device[0]) {
+      mp.device = devices[0];
+    }
+    model->mtmd = mtmd_init_from_file(engine->mmproj, model->model, mp);
+    if (!model->mtmd) {
+      fail("cannot load '%s' as a projector for this model", engine->mmproj);
+      llama_model_free(model->model);
+      free(model);
+      return UAIRT_ERR_INCOMPATIBLE_MODEL;
+    }
+  }
   *out_model = model;
   return UAIRT_OK;
 }
 
 static void destroy_model(void* handle) {
   model_t* model = handle;
+  if (model->mtmd) {
+    mtmd_free(model->mtmd);
+  }
   llama_model_free(model->model);
   free(model);
 }
@@ -268,6 +352,29 @@ static uairt_status detokenize(
   return UAIRT_OK;
 }
 
+static uairt_status create_session_ctx(const model_t* model, uint32_t n_ctx, uint32_t n_batch, session_t** out_session) {
+  session_t* session = calloc(1, sizeof(*session));
+  if (!session) {
+    return UAIRT_ERR_OUT_OF_MEMORY;
+  }
+  struct llama_context_params params = llama_context_default_params();
+  params.n_ctx = n_ctx;
+  params.n_batch = n_batch;
+  params.n_ubatch = n_batch;
+  params.no_perf = true;
+  session->ctx = llama_init_from_model(model->model, params);
+  if (!session->ctx) {
+    fail("cannot create a llama.cpp context with n_ctx=%u (out of memory?)", n_ctx);
+    free(session);
+    return UAIRT_ERR_OUT_OF_MEMORY;
+  }
+  session->model = model;
+  session->n_ctx = params.n_ctx;
+  session->n_batch = params.n_batch;
+  *out_session = session;
+  return UAIRT_OK;
+}
+
 static uairt_status create_session(
     void* model_handle,
     const uairt_option* options,
@@ -292,26 +399,8 @@ static uairt_status create_session(
   if (model->n_ctx_train > 0 && n_ctx > (unsigned long)model->n_ctx_train) {
     n_ctx = (unsigned long)model->n_ctx_train;
   }
-  session_t* session = calloc(1, sizeof(*session));
-  if (!session) {
-    return UAIRT_ERR_OUT_OF_MEMORY;
-  }
-  struct llama_context_params params = llama_context_default_params();
-  params.n_ctx = (uint32_t)n_ctx;
-  params.n_batch = (uint32_t)(n_ctx < 512 ? n_ctx : 512);
-  params.n_ubatch = params.n_batch;
-  params.no_perf = true;
-  session->ctx = llama_init_from_model(model->model, params);
-  if (!session->ctx) {
-    fail("cannot create a llama.cpp context with n_ctx=%lu (out of memory?)", n_ctx);
-    free(session);
-    return UAIRT_ERR_OUT_OF_MEMORY;
-  }
-  session->model = model;
-  session->n_ctx = params.n_ctx;
-  session->n_batch = params.n_batch;
-  *out_session = session;
-  return UAIRT_OK;
+  uint32_t n_batch = n_ctx < 512 ? (uint32_t)n_ctx : 512;
+  return create_session_ctx(model, (uint32_t)n_ctx, n_batch, (session_t**)out_session);
 }
 
 static void destroy_session(void* handle) {
@@ -387,7 +476,17 @@ static uairt_status reset(void* handle) {
 #define OPTION_TOP_P "top_p"
 #define OPTION_SEED "seed"
 #define OPTION_SYSTEM "system"
+#define OPTION_N_CTX "n_ctx"
+#define OPTION_IMAGE "image"
+#define OPTION_AUDIO "audio"
 #define COMPLETE_N_CTX 2048
+#define MEDIA_MAX 16
+#define MEDIA_FILE_MAX (20u << 20) /* 20 MiB */
+
+typedef struct {
+  int kind; /* 0 image, 1 audio */
+  const char* value;
+} media_t;
 
 typedef struct {
   const char* system;
@@ -396,6 +495,9 @@ typedef struct {
   float top_p; /* 1: off */
   uint32_t seed;
   bool has_seed;
+  long n_ctx; /* 0: default */
+  media_t media[MEDIA_MAX];
+  size_t n_media;
 } complete_options_t;
 
 static bool parse_number(const char* text, double min, double max, double* out) {
@@ -431,6 +533,21 @@ static uairt_status parse_complete_options(const uairt_option* options, size_t n
     } else if (strcmp(key, OPTION_TOP_P) == 0) {
       ok = parse_number(value, 0, 1, &number) && number > 0;
       out->top_p = (float)number;
+    } else if (strcmp(key, OPTION_IMAGE) == 0 || strcmp(key, OPTION_AUDIO) == 0) {
+      if (out->n_media >= MEDIA_MAX) {
+        fail("at most %d image and audio inputs", MEDIA_MAX);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+      if (!value[0]) {
+        fail("%s must not be empty", key);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+      out->media[out->n_media].kind = strcmp(key, OPTION_AUDIO) == 0 ? 1 : 0;
+      out->media[out->n_media].value = value;
+      ++out->n_media;
+    } else if (strcmp(key, OPTION_N_CTX) == 0) {
+      ok = parse_number(value, 1, INT_MAX, &number) && number == (long)number;
+      out->n_ctx = (long)number;
     } else {
       fail("unknown option '%s'", key);
       return UAIRT_ERR_INVALID_ARGUMENT;
@@ -503,6 +620,230 @@ static uairt_status build_prompt(
   return UAIRT_OK;
 }
 
+/* ASCII case-insensitive comparison of the file extension after the last dot. */
+static bool ext_is(const char* value, const char* ext) {
+  const char* dot = strrchr(value, '.');
+  if (!dot) {
+    return false;
+  }
+  const char* a = dot + 1;
+  while (*a && *ext) {
+    char ca = *a;
+    char cb = *ext;
+    if (ca >= 'A' && ca <= 'Z') {
+      ca = (char)(ca - 'A' + 'a');
+    }
+    if (cb >= 'A' && cb <= 'Z') {
+      cb = (char)(cb - 'A' + 'a');
+    }
+    if (ca != cb) {
+      return false;
+    }
+    ++a;
+    ++ext;
+  }
+  return *a == '\0' && *ext == '\0';
+}
+
+/* Syntax check only: no filesystem access and no projector. Runs before the mmproj check. */
+static uairt_status check_media_value(int kind, const char* value) {
+  if (kind == 0) {
+    if (strncmp(value, "http://", 7) == 0 || strncmp(value, "https://", 8) == 0) {
+      fail("llamacpp reads local files only; download the image first");
+      return UAIRT_ERR_INVALID_ARGUMENT;
+    }
+    return UAIRT_OK;
+  }
+  if (!ext_is(value, "wav") && !ext_is(value, "mp3") && !ext_is(value, "flac")) {
+    fail("audio '%s': use a .wav, .mp3 or .flac file", value);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  return UAIRT_OK;
+}
+
+static uairt_status read_media_file(const char* path, unsigned char** out, size_t* out_len) {
+  uairt_status status = check_regular_file(path, "cannot read '%s'");
+  if (status != UAIRT_OK) {
+    return status;
+  }
+  FILE* file = fopen(path, "rb");
+  if (!file) {
+    fail("cannot read '%s'", path);
+    return UAIRT_ERR_IO;
+  }
+  if (fseek(file, 0, SEEK_END) != 0) {
+    fclose(file);
+    fail("cannot read '%s'", path);
+    return UAIRT_ERR_IO;
+  }
+  long size = ftell(file);
+  if (size < 0) {
+    fclose(file);
+    fail("cannot read '%s'", path);
+    return UAIRT_ERR_IO;
+  }
+  if ((unsigned long)size > MEDIA_FILE_MAX) {
+    fclose(file);
+    fail("'%s' is larger than 20 MiB", path);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  rewind(file);
+  unsigned char* data = malloc((size_t)size ? (size_t)size : 1);
+  if (!data) {
+    fclose(file);
+    return UAIRT_ERR_OUT_OF_MEMORY;
+  }
+  if (fread(data, 1, (size_t)size, file) != (size_t)size) {
+    fclose(file);
+    free(data);
+    fail("cannot read '%s'", path);
+    return UAIRT_ERR_IO;
+  }
+  fclose(file);
+  *out = data;
+  *out_len = (size_t)size;
+  return UAIRT_OK;
+}
+
+static int base64_value(char c) {
+  if (c >= 'A' && c <= 'Z') {
+    return c - 'A';
+  }
+  if (c >= 'a' && c <= 'z') {
+    return c - 'a' + 26;
+  }
+  if (c >= '0' && c <= '9') {
+    return c - '0' + 52;
+  }
+  if (c == '+') {
+    return 62;
+  }
+  if (c == '/') {
+    return 63;
+  }
+  return -1;
+}
+
+/* Strict standard base64 decoder: standard alphabet, '=' padding only at the very end. */
+static uairt_status base64_decode(const char* in, size_t len, unsigned char** out, size_t* out_len) {
+  if (len % 4 != 0) {
+    fail("invalid base64 in image data URI");
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  size_t pad = 0;
+  if (len > 0 && in[len - 1] == '=') {
+    ++pad;
+  }
+  if (len > 1 && in[len - 2] == '=') {
+    ++pad;
+  }
+  size_t n = (len / 4) * 3 - pad;
+  if (n > MEDIA_FILE_MAX) {
+    fail("the image data URI is larger than 20 MiB");
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  unsigned char* data = malloc(n ? n : 1);
+  if (!data) {
+    return UAIRT_ERR_OUT_OF_MEMORY;
+  }
+  size_t o = 0;
+  for (size_t i = 0; i < len; i += 4) {
+    int v[4] = {0, 0, 0, 0};
+    for (int j = 0; j < 4; ++j) {
+      char c = in[i + j];
+      if (c == '=') {
+        if (i + 4 != len || j < 2) {
+          free(data);
+          fail("invalid base64 in image data URI");
+          return UAIRT_ERR_INVALID_ARGUMENT;
+        }
+        v[j] = -1;
+      } else {
+        v[j] = base64_value(c);
+        if (v[j] < 0) {
+          free(data);
+          fail("invalid base64 in image data URI");
+          return UAIRT_ERR_INVALID_ARGUMENT;
+        }
+      }
+    }
+    if (v[2] == -1 && v[3] != -1) {
+      free(data);
+      fail("invalid base64 in image data URI");
+      return UAIRT_ERR_INVALID_ARGUMENT;
+    }
+    unsigned long b = ((unsigned long)(v[0] & 0x3F) << 18) | ((unsigned long)(v[1] & 0x3F) << 12) |
+                     ((unsigned long)(v[2] & 0x3F) << 6) | (unsigned long)(v[3] & 0x3F);
+    if (o < n) {
+      data[o++] = (unsigned char)((b >> 16) & 0xFF);
+    }
+    if (o < n) {
+      data[o++] = (unsigned char)((b >> 8) & 0xFF);
+    }
+    if (o < n) {
+      data[o++] = (unsigned char)(b & 0xFF);
+    }
+  }
+  *out = data;
+  *out_len = n;
+  return UAIRT_OK;
+}
+
+static bool is_image_data_uri(const char* value) {
+  return strncmp(value, "data:image/", 11) == 0 && strstr(value, ";base64,") != NULL;
+}
+
+/* Reads and decodes one media value into a bitmap; the value already passed check_media_value. */
+static uairt_status load_media(const model_t* model, int kind, const char* value, mtmd_bitmap** out_bitmap) {
+  unsigned char* buf = NULL;
+  size_t len = 0;
+  bool from_uri = false;
+  uairt_status status;
+  if (kind == 0 && is_image_data_uri(value)) {
+    const char* b64 = strstr(value, ";base64,") + strlen(";base64,");
+    status = base64_decode(b64, strlen(b64), &buf, &len);
+    if (status != UAIRT_OK) {
+      return status;
+    }
+    from_uri = true;
+  } else {
+    status = read_media_file(value, &buf, &len);
+    if (status != UAIRT_OK) {
+      return status;
+    }
+  }
+  struct mtmd_helper_bitmap_wrapper w =
+      mtmd_helper_bitmap_init_from_buf(model->mtmd, buf, len, false, mtmd_helper_init_opt_default());
+  free(buf);
+  if (!w.bitmap) {
+    if (from_uri) {
+      fail("cannot decode the image data URI");
+    } else {
+      fail("cannot decode '%s' as an image or audio file", value);
+    }
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  if (w.video_ctx) {
+    mtmd_helper_video_free(w.video_ctx);
+    mtmd_bitmap_free(w.bitmap);
+    fail("video input is not supported");
+    return UAIRT_ERR_UNSUPPORTED;
+  }
+  bool is_audio = mtmd_bitmap_is_audio(w.bitmap);
+  if (kind == 0 && is_audio) {
+    mtmd_bitmap_free(w.bitmap);
+    fail("'%s' is audio; pass it as audio", value);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  if (kind == 1 && !is_audio) {
+    mtmd_bitmap_free(w.bitmap);
+    fail("'%s' is an image; pass it as image", value);
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  *out_bitmap = w.bitmap;
+  return UAIRT_OK;
+}
+
 /* Length of the longest prefix of `bytes` that does not end inside a UTF-8 character. */
 static size_t utf8_complete_prefix(const char* bytes, size_t len) {
   size_t back = 0;
@@ -530,48 +871,176 @@ static uairt_status complete(
   if (status != UAIRT_OK) {
     return status;
   }
+
   char* text = NULL;
   bool templated = false;
-  status = build_prompt(model, prompt, opts.system, &text, &templated);
-  if (status != UAIRT_OK) {
-    return status;
-  }
-  size_t text_len = strlen(text);
+  char* media_prompt = NULL;
   int32_t* tokens = NULL;
   void* session_handle = NULL;
   struct llama_sampler* sampler = NULL;
   char* pending = NULL;
+  mtmd_input_chunks* chunks = NULL;
+  mtmd_bitmap* bitmaps[MEDIA_MAX];
+  size_t n_loaded = 0;
+  bool has_media = opts.n_media > 0;
+  size_t needed = 0;
+  size_t max_chunk = 0;
 
-  if (text_len > INT32_MAX) {
-    fail("prompt is too large");
+  if (has_media) {
+    const char* marker = mtmd_default_marker();
+    if (strstr(prompt, marker) != NULL) {
+      fail("the prompt contains the reserved marker '%s'", marker);
+      status = UAIRT_ERR_INVALID_ARGUMENT;
+      goto done;
+    }
+    if (opts.system && strstr(opts.system, marker) != NULL) {
+      fail("the system message contains the reserved marker '%s'", marker);
+      status = UAIRT_ERR_INVALID_ARGUMENT;
+      goto done;
+    }
+    for (size_t i = 0; i < opts.n_media; ++i) {
+      status = check_media_value(opts.media[i].kind, opts.media[i].value);
+      if (status != UAIRT_OK) {
+        goto done;
+      }
+    }
+    if (!model->mtmd) {
+      fail("image and audio need the engine option mmproj=<projector .gguf>");
+      status = UAIRT_ERR_UNSUPPORTED;
+      goto done;
+    }
+    for (size_t i = 0; i < opts.n_media; ++i) {
+      bool is_audio = opts.media[i].kind == 1;
+      if (is_audio && !mtmd_support_audio(model->mtmd)) {
+        fail("this projector does not take audio");
+        status = UAIRT_ERR_UNSUPPORTED;
+        goto done;
+      }
+      if (!is_audio && !mtmd_support_vision(model->mtmd)) {
+        fail("this projector does not take images");
+        status = UAIRT_ERR_UNSUPPORTED;
+        goto done;
+      }
+    }
+    for (size_t i = 0; i < opts.n_media; ++i) {
+      status = load_media(model, opts.media[i].kind, opts.media[i].value, &bitmaps[i]);
+      if (status != UAIRT_OK) {
+        goto done;
+      }
+      n_loaded = i + 1;
+    }
+    /* One marker per media input, directly before the prompt, like llama-mtmd-cli. */
+    size_t marker_len = strlen(marker);
+    size_t prompt_len = strlen(prompt);
+    media_prompt = malloc(opts.n_media * marker_len + prompt_len + 1);
+    if (!media_prompt) {
+      status = UAIRT_ERR_OUT_OF_MEMORY;
+      goto done;
+    }
+    char* p = media_prompt;
+    for (size_t i = 0; i < opts.n_media; ++i) {
+      memcpy(p, marker, marker_len);
+      p += marker_len;
+    }
+    memcpy(p, prompt, prompt_len + 1);
+    prompt = media_prompt;
+  }
+
+  status = build_prompt(model, prompt, opts.system, &text, &templated);
+  if (status != UAIRT_OK) {
+    goto done;
+  }
+
+  if (has_media) {
+    chunks = mtmd_input_chunks_init();
+    if (!chunks) {
+      status = UAIRT_ERR_OUT_OF_MEMORY;
+      goto done;
+    }
+    mtmd_input_text t = {text, strlen(text), !templated, true};
+    int32_t res = mtmd_tokenize(model->mtmd, chunks, &t, (const mtmd_bitmap* const*)bitmaps, opts.n_media);
+    if (res == 1) {
+      fail("the number of media markers does not match the media");
+      status = UAIRT_ERR_INVALID_ARGUMENT;
+      goto done;
+    }
+    if (res == 2) {
+      fail("could not preprocess the media");
+      status = UAIRT_ERR_INVALID_ARGUMENT;
+      goto done;
+    }
+    if (res != 0) {
+      fail("mtmd_tokenize failed (%d)", res);
+      status = UAIRT_ERR_INVALID_ARGUMENT;
+      goto done;
+    }
+    needed = mtmd_helper_get_n_tokens(chunks);
+    size_t n_chunks = mtmd_input_chunks_size(chunks);
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+      const mtmd_input_chunk* chunk = mtmd_input_chunks_get(chunks, ci);
+      size_t ct = mtmd_input_chunk_get_n_tokens(chunk);
+      if (ct > max_chunk) {
+        max_chunk = ct;
+      }
+    }
+  } else {
+    size_t text_len = strlen(text);
+    if (text_len > INT32_MAX) {
+      fail("prompt is too large");
+      status = UAIRT_ERR_INVALID_ARGUMENT;
+      goto done;
+    }
+    int32_t n = -llama_tokenize(model->vocab, text, (int32_t)text_len, NULL, 0, !templated, true);
+    if (n <= 0) {
+      fail("cannot tokenize the prompt");
+      status = UAIRT_ERR_INVALID_ARGUMENT;
+      goto done;
+    }
+    tokens = malloc((size_t)n * sizeof(*tokens));
+    if (!tokens) {
+      status = UAIRT_ERR_OUT_OF_MEMORY;
+      goto done;
+    }
+    if (llama_tokenize(model->vocab, text, (int32_t)text_len, tokens, n, !templated, true) != n) {
+      fail("cannot tokenize the prompt");
+      status = UAIRT_ERR_RUNTIME;
+      goto done;
+    }
+    needed = (size_t)n;
+  }
+
+  /* Context size: the n_ctx option, else max(2048, needed + generation), capped at n_ctx_train. */
+  uint32_t n_ctx;
+  if (opts.n_ctx > 0) {
+    n_ctx = (uint32_t)opts.n_ctx;
+  } else {
+    size_t gen = opts.max_tokens ? (size_t)opts.max_tokens : 256;
+    size_t want = needed + gen;
+    n_ctx = want > COMPLETE_N_CTX ? (uint32_t)want : COMPLETE_N_CTX;
+  }
+  if (model->n_ctx_train > 0 && n_ctx > (uint32_t)model->n_ctx_train) {
+    n_ctx = (uint32_t)model->n_ctx_train;
+  }
+  if (needed >= (size_t)n_ctx) {
+    fail("the prompt is %zu tokens and the context holds %u; shorten it", needed, n_ctx);
     status = UAIRT_ERR_INVALID_ARGUMENT;
     goto done;
   }
-  int32_t needed = -llama_tokenize(model->vocab, text, (int32_t)text_len, NULL, 0, !templated, true);
-  if (needed <= 0) {
-    fail("cannot tokenize the prompt");
-    status = UAIRT_ERR_INVALID_ARGUMENT;
-    goto done;
-  }
-  tokens = malloc((size_t)needed * sizeof(*tokens));
-  if (!tokens || llama_tokenize(model->vocab, text, (int32_t)text_len, tokens, needed, !templated, true) != needed) {
-    fail("cannot tokenize the prompt");
-    status = tokens ? UAIRT_ERR_RUNTIME : UAIRT_ERR_OUT_OF_MEMORY;
-    goto done;
-  }
 
-  uairt_option n_ctx_option = {"n_ctx", "2048"};
-  status = create_session((void*)model, &n_ctx_option, 1, &session_handle);
+  /* Media sessions need a ubatch that covers the largest media chunk for non-causal projectors. */
+  uint32_t n_batch;
+  if (has_media) {
+    size_t want = max_chunk > 2048 ? max_chunk : 2048;
+    n_batch = want < n_ctx ? (uint32_t)want : n_ctx;
+  } else {
+    n_batch = n_ctx < 512 ? n_ctx : 512;
+  }
+  status = create_session_ctx(model, n_ctx, n_batch, (session_t**)&session_handle);
   if (status != UAIRT_OK) {
     goto done;
   }
   session_t* session = session_handle;
-  if ((size_t)needed >= session->n_ctx) {
-    fail("the prompt is %d tokens and the context holds %u; shorten it", needed, session->n_ctx);
-    status = UAIRT_ERR_INVALID_ARGUMENT;
-    goto done;
-  }
-  size_t budget = session->n_ctx - (size_t)needed;
+  size_t budget = n_ctx - needed;
   if (opts.max_tokens && (size_t)opts.max_tokens < budget) {
     budget = (size_t)opts.max_tokens;
   }
@@ -593,10 +1062,24 @@ static uairt_status complete(
     llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
   }
 
-  status = append(session, tokens, (size_t)needed);
-  if (status != UAIRT_OK) {
-    goto done;
+  if (has_media) {
+    llama_pos new_pos = 0;
+    int32_t ev = mtmd_helper_eval_chunks(model->mtmd, session->ctx, chunks, 0, 0, (int32_t)session->n_batch, true, &new_pos);
+    if (ev != 0) {
+      llama_memory_clear(llama_get_memory(session->ctx), true);
+      session->pos = 0;
+      fail("llama.cpp could not process the image or audio (%d)", ev);
+      status = UAIRT_ERR_RUNTIME;
+      goto done;
+    }
+    session->pos = (size_t)new_pos;
+  } else {
+    status = append(session, tokens, needed);
+    if (status != UAIRT_OK) {
+      goto done;
+    }
   }
+
   size_t pending_len = 0;
   size_t pending_cap = 64;
   pending = malloc(pending_cap);
@@ -644,6 +1127,12 @@ static uairt_status complete(
   }
 
 done:
+  for (size_t i = 0; i < n_loaded; ++i) {
+    mtmd_bitmap_free(bitmaps[i]);
+  }
+  if (chunks) {
+    mtmd_input_chunks_free(chunks);
+  }
   free(pending);
   if (sampler) {
     llama_sampler_free(sampler);
@@ -652,9 +1141,211 @@ done:
     destroy_session(session_handle);
   }
   free(tokens);
+  free(media_prompt);
   free(text);
   return status;
 }
+
+#define OPTION_NORMALIZE "normalize"
+#define OPTION_POOLING "pooling"
+
+typedef struct {
+  bool normalize;                       /* true: unit length */
+  enum llama_pooling_type pooling;      /* UNSPECIFIED: the model's own */
+} embed_options_t;
+
+static const char* pooling_name(enum llama_pooling_type pooling) {
+  switch (pooling) {
+    case LLAMA_POOLING_TYPE_NONE:
+      return "none";
+    case LLAMA_POOLING_TYPE_MEAN:
+      return "mean";
+    case LLAMA_POOLING_TYPE_CLS:
+      return "cls";
+    case LLAMA_POOLING_TYPE_LAST:
+      return "last";
+    case LLAMA_POOLING_TYPE_RANK:
+      return "rank";
+    default:
+      return "unspecified";
+  }
+}
+
+static uairt_status parse_embed_options(const uairt_option* options, size_t num_options, embed_options_t* out) {
+  *out = (embed_options_t){.normalize = true, .pooling = LLAMA_POOLING_TYPE_UNSPECIFIED};
+  for (size_t i = 0; i < num_options; ++i) {
+    const char* key = options[i].key;
+    const char* value = options[i].value ? options[i].value : "";
+    if (strcmp(key, OPTION_NORMALIZE) == 0) {
+      if (strcmp(value, "true") == 0 || strcmp(value, "1") == 0) {
+        out->normalize = true;
+      } else if (strcmp(value, "false") == 0 || strcmp(value, "0") == 0) {
+        out->normalize = false;
+      } else {
+        fail("invalid value '%s' for option 'normalize'", value);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+    } else if (strcmp(key, OPTION_POOLING) == 0) {
+      if (strcmp(value, "mean") == 0) {
+        out->pooling = LLAMA_POOLING_TYPE_MEAN;
+      } else if (strcmp(value, "cls") == 0) {
+        out->pooling = LLAMA_POOLING_TYPE_CLS;
+      } else if (strcmp(value, "last") == 0) {
+        out->pooling = LLAMA_POOLING_TYPE_LAST;
+      } else {
+        fail("invalid value '%s' for option 'pooling' (mean, cls or last)", value);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+    } else {
+      fail("unknown option '%s'", key);
+      return UAIRT_ERR_INVALID_ARGUMENT;
+    }
+  }
+  return UAIRT_OK;
+}
+
+static uairt_status embed(
+    void* handle,
+    const char* text,
+    const uairt_option* options,
+    size_t num_options,
+    float* out,
+    size_t capacity,
+    size_t* out_count) {
+  const model_t* model = handle;
+  embed_options_t opts;
+  uairt_status status = parse_embed_options(options, num_options, &opts);
+  if (status != UAIRT_OK) {
+    return status;
+  }
+  size_t text_len = strlen(text);
+  int32_t* tokens = NULL;
+  struct llama_context* ctx = NULL;
+  struct llama_batch batch = {0};
+  bool has_batch = false;
+
+  if (text_len > INT32_MAX) {
+    fail("text is too large to tokenize");
+    status = UAIRT_ERR_INVALID_ARGUMENT;
+    goto done;
+  }
+  int32_t needed = -llama_tokenize(model->vocab, text, (int32_t)text_len, NULL, 0, true, true);
+  if (needed <= 0) {
+    fail("cannot tokenize the text");
+    status = UAIRT_ERR_INVALID_ARGUMENT;
+    goto done;
+  }
+  tokens = malloc((size_t)needed * sizeof(*tokens));
+  if (!tokens) {
+    status = UAIRT_ERR_OUT_OF_MEMORY;
+    goto done;
+  }
+  if (llama_tokenize(model->vocab, text, (int32_t)text_len, tokens, needed, true, true) != needed) {
+    fail("cannot tokenize the text");
+    status = UAIRT_ERR_RUNTIME;
+    goto done;
+  }
+  if (model->n_ctx_train > 0 && needed > model->n_ctx_train) {
+    fail("the text is %d tokens and the model takes at most %d", needed, model->n_ctx_train);
+    status = UAIRT_ERR_INVALID_ARGUMENT;
+    goto done;
+  }
+
+  int32_t dim = llama_model_n_embd_out(model->model);
+  if (dim <= 0) {
+    fail("this model has no embedding output");
+    status = UAIRT_ERR_UNSUPPORTED;
+    goto done;
+  }
+  *out_count = (size_t)dim;
+  if (capacity < (size_t)dim) {
+    fail("embedding buffer too small: %zu values needed", (size_t)dim);
+    status = UAIRT_ERR_INVALID_ARGUMENT;
+    goto done;
+  }
+
+  uint32_t n_tokens = (uint32_t)needed;
+  struct llama_context_params params = llama_context_default_params();
+  params.embeddings = true;
+  params.pooling_type = opts.pooling;
+  params.n_ctx = n_tokens;
+  params.n_batch = n_tokens;
+  params.n_ubatch = n_tokens;
+  params.no_perf = true;
+  ctx = llama_init_from_model(model->model, params);
+  if (!ctx) {
+    fail("cannot create a llama.cpp context for the embedding (out of memory?)");
+    status = UAIRT_ERR_OUT_OF_MEMORY;
+    goto done;
+  }
+
+  enum llama_pooling_type pooling = llama_pooling_type(ctx);
+  if (pooling == LLAMA_POOLING_TYPE_NONE || pooling == LLAMA_POOLING_TYPE_RANK) {
+    fail("this model has no pooled embedding (pooling %s); pass pooling=mean, cls or last", pooling_name(pooling));
+    status = UAIRT_ERR_UNSUPPORTED;
+    goto done;
+  }
+
+  batch = llama_batch_init((int32_t)n_tokens, 0, 1);
+  has_batch = true;
+  batch.n_tokens = (int32_t)n_tokens;
+  for (int32_t i = 0; i < (int32_t)n_tokens; ++i) {
+    batch.token[i] = tokens[i];
+    batch.pos[i] = i;
+    batch.n_seq_id[i] = 1;
+    batch.seq_id[i][0] = 0;
+    batch.logits[i] = 1;
+  }
+
+  int result;
+  if (llama_model_has_encoder(model->model) && !llama_model_has_decoder(model->model)) {
+    result = llama_encode(ctx, batch);
+  } else {
+    llama_memory_clear(llama_get_memory(ctx), true);
+    result = llama_decode(ctx, batch);
+  }
+  if (result != 0) {
+    fail("llama.cpp could not compute the embedding (%d)", result);
+    status = UAIRT_ERR_RUNTIME;
+    goto done;
+  }
+
+  const float* v = llama_get_embeddings_seq(ctx, 0);
+  if (!v) {
+    fail("llama.cpp returned no embedding");
+    status = UAIRT_ERR_RUNTIME;
+    goto done;
+  }
+  if (opts.normalize) {
+    double sum = 0.0;
+    for (int32_t i = 0; i < dim; ++i) {
+      sum += (double)v[i] * (double)v[i];
+    }
+    sum = sqrt(sum);
+    float norm = sum > 0.0 ? (float)(1.0 / sum) : 0.0f;
+    for (int32_t i = 0; i < dim; ++i) {
+      out[i] = v[i] * norm;
+    }
+  } else {
+    memcpy(out, v, (size_t)dim * sizeof(float));
+  }
+
+done:
+  if (has_batch) {
+    llama_batch_free(batch);
+  }
+  if (ctx) {
+    llama_free(ctx);
+  }
+  free(tokens);
+  return status;
+}
+
+static const uairt_embed_api kEmbed = {
+    .struct_size = sizeof(uairt_embed_api),
+    .abi_version = UAIRT_EMBED_ABI_VERSION,
+    .embed = embed,
+};
 
 static const uairt_text_api kText = {
     .struct_size = sizeof(uairt_text_api),
@@ -693,6 +1384,7 @@ static const uairt_backend_api kApi = {
     .run = run,
     .session = &kSession,
     .text = &kText,
+    .embed = &kEmbed,
 };
 
 UAIRT_API const uairt_backend_api* UAIRT_BACKEND_ENTRY(const uairt_host_api* host) {

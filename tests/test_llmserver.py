@@ -21,6 +21,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODELS = ["fake-model", "gone", "tagged:latest", "openai/gpt-4.1-mini", "auto", "models/gemini-test"]
 
+# The directory the fake server writes the last /v1/embeddings request to, so the C test can check it.
+RECORD = {"dir": None}
+
+
+def record_request(name, body):
+    directory = RECORD["dir"]
+    if not directory:
+        return
+    path = os.path.join(directory, name)
+    with open(path + ".tmp", "w") as f:
+        json.dump(body, f)
+    os.replace(path + ".tmp", path)
+
 
 def describe(part):
     """Renders one content part so the C test can check what the backend sent."""
@@ -73,10 +86,38 @@ def make_handler(required_key):
             self.wfile.write(b"data: " + data.encode() + b"\n\n")
             self.wfile.flush()
 
+        def _embeddings(self, body):
+            text = body["input"]
+            model = body.get("model")
+            if text == "bad-shape":
+                self._json(200, {"object": "list", "data": [], "model": model})
+                return
+            if text == "big":
+                vector = [1.0] * 70000
+            elif text == "huge":
+                vector = [1e300, 1.0]
+            elif body.get("dimensions"):
+                # The length follows `dimensions` so the C test can see it reached the server.
+                vector = [float(i + 1) for i in range(int(body["dimensions"]))]
+            elif text == "hi":
+                vector = [3.0, 4.0]
+            else:
+                vector = [float(len(text))]
+            self._json(200, {
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": vector}],
+                "model": model,
+                "usage": {"prompt_tokens": len(text), "total_tokens": len(text)},
+            })
+
         def do_POST(self):
             if not self._authorized():
                 return
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            if self.path == "/v1/embeddings":
+                record_request("last_embeddings.json", body)
+                self._embeddings(body)
+                return
             if self.path != "/v1/chat/completions":
                 self._json(404, {"error": "no such path"})
                 return
@@ -157,6 +198,7 @@ def main():
     keyed_url = "http://127.0.0.1:%d" % keyed.server_address[1]
     with tempfile.TemporaryDirectory() as fixtures:
         write_fixtures(fixtures)
+        RECORD["dir"] = fixtures
         result = subprocess.run([
             exe, plugin, reference or "-", plain_url, keyed_url, plain_url + "/v1", fixtures,
         ])

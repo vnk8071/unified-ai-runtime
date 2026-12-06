@@ -468,11 +468,18 @@ if(UAIRT_BUILD_LLAMACPP)
       "(or set UAIRT_LLAMACPP_ROOT to a llama.cpp checkout).")
   endif()
 
-  # The comparison test runs llama.cpp's own llama-completion, so tools are built only when that test is enabled.
-  if(DEFINED ENV{UAIRT_LLAMACPP_TEST_MODEL})
+  # The comparison tests run llama.cpp's own tools, so they are built only when a test that needs them is enabled.
+  if(DEFINED ENV{UAIRT_LLAMACPP_TEST_MODEL} OR DEFINED ENV{UAIRT_LLAMACPP_EMBED_MODEL}
+      OR (DEFINED ENV{UAIRT_LLAMACPP_MMPROJ} AND DEFINED ENV{UAIRT_LLAMACPP_VLM_MODEL}))
     set(UAIRT_LLAMACPP_TOOLS ON)
   else()
     set(UAIRT_LLAMACPP_TOOLS OFF)
+  endif()
+  # llama-embedding lives under LLAMA_BUILD_EXAMPLES; build it only when the embedding comparison needs it.
+  if(DEFINED ENV{UAIRT_LLAMACPP_EMBED_MODEL})
+    set(UAIRT_LLAMACPP_EMBED_EXAMPLES ON)
+  else()
+    set(UAIRT_LLAMACPP_EMBED_EXAMPLES OFF)
   endif()
   set(UAIRT_SAVED_BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS})
   set(BUILD_SHARED_LIBS OFF)
@@ -480,9 +487,11 @@ if(UAIRT_BUILD_LLAMACPP)
   set(LLAMA_BUILD_COMMON ${UAIRT_LLAMACPP_TOOLS} CACHE BOOL "" FORCE)
   set(LLAMA_BUILD_TOOLS ${UAIRT_LLAMACPP_TOOLS} CACHE BOOL "" FORCE)
   set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-  set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(LLAMA_BUILD_EXAMPLES ${UAIRT_LLAMACPP_EMBED_EXAMPLES} CACHE BOOL "" FORCE)
   set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
   set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+  set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+  set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
   set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
   if(APPLE)
     set(GGML_METAL ON CACHE BOOL "" FORCE)
@@ -498,7 +507,7 @@ if(UAIRT_BUILD_LLAMACPP)
   add_library(uairt_backend_llamacpp MODULE src/backends/llamacpp.c)
   target_include_directories(uairt_backend_llamacpp PRIVATE include)
   target_compile_definitions(uairt_backend_llamacpp PRIVATE UAIRT_BUILDING_SHARED)
-  target_link_libraries(uairt_backend_llamacpp PRIVATE llama Threads::Threads)
+  target_link_libraries(uairt_backend_llamacpp PRIVATE llama mtmd Threads::Threads)
   set_target_properties(uairt_backend_llamacpp PROPERTIES
     PREFIX "lib" C_VISIBILITY_PRESET hidden LINKER_LANGUAGE CXX)
   # Only uairt_backend_get_api may be visible: llama.cpp and ggml must not clash with another ggml in the process.
@@ -591,10 +600,14 @@ if(UAIRT_BUILD_LLMSERVER)
   endif()
   set_target_properties(uairt_backend_llmserver PROPERTIES PREFIX "lib" C_VISIBILITY_PRESET hidden)
   install(TARGETS uairt_backend_llmserver LIBRARY DESTINATION lib/uairt)
-  if(UAIRT_BUILD_EXAMPLES)
-    add_executable(llm_complete examples/llm_complete.c)
-    target_link_libraries(llm_complete PRIVATE uairt)
-  endif()
+endif()
+
+# llm_complete and llm_embed work with either backend, so they are added once here, after both blocks.
+if(UAIRT_BUILD_EXAMPLES AND (UAIRT_BUILD_LLAMACPP OR UAIRT_BUILD_LLMSERVER))
+  add_executable(llm_complete examples/llm_complete.c)
+  target_link_libraries(llm_complete PRIVATE uairt)
+  add_executable(llm_embed examples/llm_embed.c)
+  target_link_libraries(llm_embed PRIVATE uairt)
 endif()
 
 option(UAIRT_BUILD_TRANSFORMERSJS "Build the Transformers.js backend plugin (POSIX; runs a Node worker, you install Node and @huggingface/transformers)" OFF)
@@ -833,8 +846,13 @@ if(UAIRT_BUILD_TESTS)
     add_test(NAME llamacpp_errors COMMAND test_llamacpp $<TARGET_FILE:uairt_backend_llamacpp>
       ${CMAKE_CURRENT_BINARY_DIR})
     if(DEFINED ENV{UAIRT_LLAMACPP_TEST_MODEL})
+      set(UAIRT_LLAMACPP_VISION_ARGS "")
+      if(DEFINED ENV{UAIRT_LLAMACPP_MMPROJ} AND DEFINED ENV{UAIRT_LLAMACPP_VLM_MODEL})
+        set(UAIRT_LLAMACPP_VISION_ARGS $ENV{UAIRT_LLAMACPP_VLM_MODEL} $ENV{UAIRT_LLAMACPP_MMPROJ}
+          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/tools/mtmd/test-1.jpeg)
+      endif()
       add_test(NAME llamacpp_model COMMAND test_llamacpp $<TARGET_FILE:uairt_backend_llamacpp>
-        ${CMAKE_CURRENT_BINARY_DIR} $ENV{UAIRT_LLAMACPP_TEST_MODEL})
+        ${CMAKE_CURRENT_BINARY_DIR} $ENV{UAIRT_LLAMACPP_TEST_MODEL} ${UAIRT_LLAMACPP_VISION_ARGS})
       if(UAIRT_BUILD_EXAMPLES)
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
         add_dependencies(llm_generate llama-completion)
@@ -844,6 +862,23 @@ if(UAIRT_BUILD_TESTS)
           $<TARGET_FILE:llama-completion> $ENV{UAIRT_LLAMACPP_TEST_MODEL}
           --llm-stream $<TARGET_FILE:llm_stream>)
       endif()
+    endif()
+    if(DEFINED ENV{UAIRT_LLAMACPP_EMBED_MODEL} AND UAIRT_BUILD_EXAMPLES)
+      find_package(Python3 REQUIRED COMPONENTS Interpreter)
+      add_dependencies(llm_embed llama-embedding)
+      add_test(NAME llamacpp_embed_vs_llama_embedding COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_embed_with_llamacpp.py
+        $<TARGET_FILE:llm_embed> $<TARGET_FILE:uairt_backend_llamacpp>
+        $<TARGET_FILE:llama-embedding> $ENV{UAIRT_LLAMACPP_EMBED_MODEL})
+    endif()
+    if(DEFINED ENV{UAIRT_LLAMACPP_MMPROJ} AND DEFINED ENV{UAIRT_LLAMACPP_VLM_MODEL} AND UAIRT_BUILD_EXAMPLES)
+      find_package(Python3 REQUIRED COMPONENTS Interpreter)
+      add_dependencies(llm_complete llama-mtmd-cli)
+      add_test(NAME llamacpp_vision_vs_mtmd_cli COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_vision_with_llamacpp.py
+        $<TARGET_FILE:llm_complete> $<TARGET_FILE:uairt_backend_llamacpp>
+        $<TARGET_FILE:llama-mtmd-cli> $ENV{UAIRT_LLAMACPP_VLM_MODEL} $ENV{UAIRT_LLAMACPP_MMPROJ}
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/tools/mtmd/test-1.jpeg)
     endif()
   endif()
 

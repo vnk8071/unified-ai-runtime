@@ -255,6 +255,25 @@ quietly. It is not an agent runtime. If your models are all ONNX, ONNX Runtime a
 execution providers may already be enough; UAIRT is for mixing artifact formats behind one
 API, with a plain C ABI that other languages can bind to. (Behind that ABI the core is C++17 with no C++ runtime dependency; plugins stay C or C++ as they like.)
 
+## AI capabilities
+
+UAIRT runs compiled models. The table lists what you can do with them through the C API (and the Python binding), with the
+backends that do it and what was verified; preparing inputs and reading outputs is in
+[docs/agents/pre-post-processing.md](docs/agents/pre-post-processing.md).
+
+| Task | How | Backends | Verified |
+|---|---|---|---|
+| Text generation and chat | `uairt_model_complete`, or sessions and `uairt_llm` for token-level control | llamacpp, llmserver (local servers and cloud APIs) | llama.cpp on Apple M5, RTX 3060, Snapdragon X Elite, SM8850; Ollama; Gemini |
+| Image and audio input to a language model | `image` and `audio` options of `uairt_model_complete` | llmserver; llamacpp with an `mmproj` projector | Gemini (`gemini-2.5-flash`): image and audio; llama.cpp: SmolVLM-256M image input, equal to `llama-mtmd-cli`; audio untested |
+| Text embeddings | `uairt_model_embed` | llamacpp (GGUF embedding models), llmserver (`/embeddings`) | Qwen3-Embedding-0.6B on Apple M5, equal to `llama-embedding`; Gemini `gemini-embedding-001` |
+| Speech to text | whisper.cpp backend (`uairt_model_run` on PCM) | whispercpp | `tiny.en` on Apple M5, equal to `whisper-cli` |
+| Image classification and image embeddings | `uairt_model_run` + `prepost` recipe | any tensor backend (ONNX Runtime, CoreML, TFLite, OpenVINO, NCNN, MNN, ExecuTorch, TensorRT, QNN, Paddle Lite) | classification recipe run on Apple M5 (pre-post-processing playbook, section 5.1) |
+| Object detection | `uairt_model_run` + `prepost.letterbox` and box decoding | any tensor backend | YOLO through TensorRT (`detect_tensorrt.py`); YOLOv9t through CoreML on an iPhone 12; YOLOX on an SM8850 board (TFLite) |
+| Segmentation, depth, other tensor models | `uairt_model_run` | any tensor backend | recipes written, not run (see the playbook) |
+
+Not in UAIRT (by design): training and fine-tuning, RAG pipelines, image/video/music generation loops, audio decoding; build
+those on top of the calls above. See [docs/design.md](docs/design.md) "Scope".
+
 ## Status
 
 Version 0.2.1, pre-1.0: the API and ABI may change. See [CHANGELOG.md](CHANGELOG.md).
@@ -265,8 +284,8 @@ Version 0.2.1, pre-1.0: the API and ABI may change. See [CHANGELOG.md](CHANGELOG
 | QNN | `.dlc`, context binaries; CPU and HTP; DMABUF zero-copy; compiled-context cache | Qualcomm QCS6490 and QCS8550, Windows 11 ARM64 on a Snapdragon X Elite NPU, and Android on an SM8850 board (HTP v81, a float context binary and a w8a8 `.dlc`); byte-identical to `qnn-net-run` |
 | TFLite | `.tflite`; CPU kernels, optional QNN delegate | Qualcomm QCS6490 (CPU path only); identical to `tflite_bench`. On an Android SM8850 board a w8a8 YOLOX ran on the CPU and through the QNN delegate, but there was no TFLite reference tool there to compare with, and the delegate was slower than the CPU for that model |
 | CoreML | `.mlmodelc`, `.mlpackage`, `.mlmodel`; multi-array I/O, image inputs | Apple M5; identical to CoreML itself. On an iPhone 12 (iOS 18.1.1), linked statically into an app: a small model equals the Mac's result, and a YOLOv9t detector gives the Mac's detections (3.3 ms with the Neural Engine) |
-| llama.cpp | `.gguf`; sessions (tokenize, append, logits); text completion (`uairt_model_complete`); `device` picks a llama.cpp device (`CUDA0`, `Vulkan0`, `GPUOpenCL`, `HTP0`) | Apple M5 (Metal); Ubuntu 24.04 x86_64 RTX 3060 (CUDA and Vulkan); Windows 11 ARM64 Snapdragon X Elite (CPU, OpenCL on the Adreno GPU, Hexagon NPU as `HTP0`). `ctest` compares with llama.cpp's own greedy output; some GPU and NPU outputs differ from the CPU's after a few tokens (see [docs/backends/llamacpp.md](docs/backends/llamacpp.md)); an Android SM8850 board (CPU): text identical to `llama-completion` |
-| LLM servers and cloud APIs | Ollama, LM Studio, SGLang and cloud APIs (OpenAI, Groq, OpenRouter, DeepSeek, Mistral, Anthropic, Gemini) through one `llmserver` backend (attach to a running server or a cloud API over HTTP; text in, streamed text out; `image` and `audio` inputs for multimodal models; no tensors or sessions) | macOS arm64 with Ollama: output identical to a direct request. Google AI Studio (`gemini-2.5-flash`): text identical to a direct request, and image and audio input. The other cloud providers, LM Studio, SGLang and Modular MAX (`max serve`, via `base_url`) untested (see [docs/backends/llmserver.md](docs/backends/llmserver.md)) |
+| llama.cpp | `.gguf`; sessions (tokenize, append, logits); text completion (`uairt_model_complete`); embeddings (`uairt_model_embed`); image and audio input with an `mmproj` projector; `device` picks a llama.cpp device (`CUDA0`, `Vulkan0`, `GPUOpenCL`, `HTP0`) | Apple M5 (Metal); Ubuntu 24.04 x86_64 RTX 3060 (CUDA and Vulkan); Windows 11 ARM64 Snapdragon X Elite (CPU, OpenCL on the Adreno GPU, Hexagon NPU as `HTP0`). `ctest` compares with llama.cpp's own greedy output; some GPU and NPU outputs differ from the CPU's after a few tokens (see [docs/backends/llamacpp.md](docs/backends/llamacpp.md)); an Android SM8850 board (CPU): text identical to `llama-completion`. Embeddings: Qwen3-Embedding-0.6B Q8_0 on Apple M5, max absolute difference 0.0 from `llama-embedding` on the CPU and Metal. Image input: SmolVLM-256M-Instruct Q8_0 with its Q8_0 mmproj gives the same text as `llama-mtmd-cli` |
+| LLM servers and cloud APIs | Ollama, LM Studio, SGLang and cloud APIs (OpenAI, Groq, OpenRouter, DeepSeek, Mistral, Anthropic, Gemini) through one `llmserver` backend (attach to a running server or a cloud API over HTTP; text in, streamed text out; embeddings (`/embeddings`); `image` and `audio` inputs for multimodal models; no tensors or sessions) | macOS arm64 with Ollama: output identical to a direct request. Google AI Studio (`gemini-2.5-flash`): text identical to a direct request, and image and audio input; `gemini-embedding-001`: 3072 values, `dimensions=768` honored. The other cloud providers, LM Studio, SGLang and Modular MAX (`max serve`, via `base_url`) untested (see [docs/backends/llmserver.md](docs/backends/llmserver.md)) |
 | OpenVINO | IR (`.xml` + `.bin`) and `.onnx`, static shapes; any OpenVINO device | an Intel Core CPU, and an x64 build under emulation on a Snapdragon X Elite laptop (there is no Windows ARM64 OpenVINO); bit-identical to OpenVINO's Python API. GPU and NPU devices untested |
 | NCNN | `.param` + `.bin`, float32, static shapes; CPU and Vulkan | i9-9900K CPU and a GTX 1650 through Vulkan (matches NCNN's Python API); a Snapdragon X Elite laptop, CPU and Adreno GPU through Vulkan, same detections |
 | MNN | `.mnn` (from ONNX, TFLite or TorchScript with `mnnconvert`); host memory, static shapes; CPU, and Metal | Apple M5, CPU and Metal: identical to MNN's own Python API on three models and five option sets each; cross-compiled for Android with the NDK, **not run on a device**. OpenCL, Vulkan and CUDA untested |
@@ -467,6 +486,13 @@ Options: `n_gpu_layers` (default 99; `0` stays on the CPU) and `device` (one lla
 `build/llm_stream` is the same with sampling and streaming text (`libuairt_llm`, [docs/api.md](docs/api.md#generation-uairtuairt_llmh-libuairt_llm)):
 `build/llm_stream build/libuairt_backend_llamacpp.so model.gguf "The capital of France is" 40 0.8 40 0.95 7` (temperature, top-k, top-p, seed).
 
+An embedding model and a multimodal model use the same plugin:
+
+```bash
+build/llm_embed build/libuairt_backend_llamacpp.so llamacpp Qwen3-Embedding-0.6B-Q8_0.gguf "The capital of France is Paris."
+build/llm_complete build/libuairt_backend_llamacpp.so llamacpp model.gguf "What is in this picture?" image=cat.jpg engine.mmproj=mmproj.gguf
+```
+
 ### LLM servers and cloud APIs
 
 Attaches to a server you have already started and gives you the same text API (`uairt_model_complete`) as llama.cpp. It needs libcurl and downloads no model.
@@ -612,8 +638,9 @@ vendor SDK file is committed.
 Python (`bindings/python`), Rust (`bindings/rust`) and a header-only C++17 wrapper
 (`include/uairt/uairt.hpp`) are done, and run on Windows ARM64 too. Each has a `run_qnn` example, and Python also has
 `detect_tensorrt.py`. The Python binding has `AutoModel`, which picks the backend from the model file and device and finds
-backend plugins on its own (`uairt.AutoModel.from_file("model.dlc", device="npu")`), and `Model.complete` takes `image` and `audio`
-(a list sends several) for multimodal models through `llmserver`. A wheel with the native library and the
+backend plugins on its own (`uairt.AutoModel.from_file("model.dlc", device="npu")`), `Model.complete` takes `image` and `audio`
+(a list sends several) for multimodal models through `llmserver`, and `Model.embed` returns an embedding from `llamacpp` or
+`llmserver`. A wheel with the native library and the
 ONNX Runtime plugin is on PyPI (`pip install "uairt[onnxruntime]"`; see [docs/releasing.md](docs/releasing.md)). See
 [bindings/README.md](bindings/README.md) and [bindings/python/README.md](bindings/python/README.md).
 

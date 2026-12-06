@@ -12,7 +12,7 @@ cmake -S . -B build-shared -DBUILD_SHARED_LIBS=ON -DUAIRT_BUILD_LLAMACPP=ON && c
 
 | Folder | What is there | Run |
 |---|---|---|
-| `c` (this folder's `*.c`) | `quickstart.c`, `run_model.c` (any model), `llm_generate.c` (your own greedy loop), `llm_stream.c` (`uairt_llm`), `llm_complete.c` (text servers) | `build-shared/quickstart` |
+| `c` (this folder's `*.c`) | `quickstart.c`, `run_model.c` (any model), `llm_generate.c` (your own greedy loop), `llm_stream.c` (`uairt_llm`), `llm_complete.c` (text servers), `llm_embed.c` (embeddings) | `build-shared/quickstart` |
 | [`cpp/`](cpp) | `uairt.hpp`, a header-only RAII wrapper with exceptions, and `quickstart.cpp`, `llm_stream.cpp` | `build-shared/examples/cpp/quickstart_cpp` |
 | [`python/`](python) | `quickstart.py`, `llm_stream.py`, `cloud_complete.py` (a cloud API or self-hosted gateway through `llmserver`, with images and audio), `session_loop.py` (your own sampling loop over the logits, with NumPy); `auto_model.py` (any model), `llm_generate.py`, `run_qnn.py`, `detect_tensorrt.py`; `inspect_model.py` and `prepost.py`, the helpers behind [docs/agents/pre-post-processing.md](../docs/agents/pre-post-processing.md) | `PYTHONPATH=bindings/python UAIRT_LIBRARY=build-shared/libuairt.dylib python examples/python/quickstart.py` |
 | [`ios/`](ios) | A UIKit app that links the core and the CoreML backend statically, runs bundled CoreML models on an iPhone and detects objects live from the camera | see [ios/README.md](ios/README.md) |

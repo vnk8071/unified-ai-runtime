@@ -96,6 +96,20 @@ typedef struct uairt_text_api {
       void* user_data);
 } uairt_text_api;
 
+#define UAIRT_EMBED_ABI_VERSION 1
+
+/*
+ * Optional text embedding. `text` is NUL terminated. The backend writes the embedding of the whole text to `out` and sets
+ * `*out_count` to its dimension, also when `capacity` is too small (then it fails with UAIRT_ERR_INVALID_ARGUMENT and writes
+ * nothing). `out` may be NULL when `capacity` is 0. The backend must not retain `text` or `options`.
+ */
+typedef struct uairt_embed_api {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  uairt_status (*embed)(void* model, const char* text, const uairt_option* options, size_t num_options, float* out,
+                        size_t capacity, size_t* out_count);
+} uairt_embed_api;
+
 /*
  * Handles are opaque to the host. Backends must not throw across this boundary
  * and must not retain pointers from `uairt_tensor` or `uairt_model_source` after
@@ -143,6 +157,8 @@ typedef struct uairt_backend_api {
   const uairt_session_api* session;
   /* Optional, appended after `session` under the same rule: read only when struct_size covers it. NULL: no text API. */
   const uairt_text_api* text;
+  /* Optional, appended after `text` under the same rule: read only when struct_size covers it. NULL: no embeddings. */
+  const uairt_embed_api* embed;
 } uairt_backend_api;
 
 typedef const uairt_backend_api* (*uairt_backend_get_api_fn)(

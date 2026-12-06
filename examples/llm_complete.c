@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* usage: llm_complete <plugin> <llamacpp|ollama|lmstudio|sglang|openai|groq|openrouter|deepseek|mistral|anthropic|gemini|http://host:port> <model.gguf or model name> "<prompt>" [key=value ...] [engine.key=value ...] */
 /* llamacpp loads the plugin libuairt_backend_llamacpp; the others need libuairt_backend_llmserver. */
-/* The key=value pairs are options of uairt_model_complete: max_tokens, temperature, top_p, seed, system, image, audio. */
-/* engine.key=value sets an engine option, for example engine.api_key_env=GATEWAY_TOKEN or engine.check_model=0. */
+/* The key=value pairs are options of uairt_model_complete: max_tokens, temperature, top_p, seed, system, image, audio, n_ctx. */
+/* engine.key=value sets an engine option, for example engine.api_key_env=GATEWAY_TOKEN or engine.check_model=0 for llmserver, */
+/* engine.n_gpu_layers=0, engine.device=CUDA0 or engine.mmproj=mmproj.gguf for llamacpp. */
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -77,8 +78,7 @@ int main(int argc, char** argv) {
   uairt_model_source source = {.struct_size = sizeof(source), .path = argv[3]};
   uairt_status status = uairt_load_backend_library(argv[1]);
   if (status == UAIRT_OK) {
-    status = local ? uairt_engine_create("llamacpp", NULL, 0, &engine)
-                   : uairt_engine_create("llmserver", engine_options, num_engine_options, &engine);
+    status = uairt_engine_create(local ? "llamacpp" : "llmserver", engine_options, num_engine_options, &engine);
   }
   if (status == UAIRT_OK) {
     status = uairt_model_load(engine, &source, &model);

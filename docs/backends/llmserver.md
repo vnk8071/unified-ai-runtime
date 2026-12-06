@@ -114,11 +114,31 @@ Both may repeat, at most 16 in total per call, and each file is at most 20 MiB. 
 `input_audio` content parts after the prompt text, in the order the options are given. The model must accept that input; a
 text-only model or server rejects or ignores it. The output is still streamed text. The backend reads the named files, so pass
 only paths your application chose. A gateway in between must forward content parts; some reduce messages to text. The
-`llamacpp` backend does not take these options yet (`UAIRT_ERR_INVALID_ARGUMENT`).
+`llamacpp` backend takes the same options with an `mmproj` projector (see [llamacpp.md](llamacpp.md#images-and-audio)).
 
 ```bash
 llm_complete <plugin> openai gpt-4.1-mini "What is in this picture?" image=cat.jpg
 ```
+
+## Embeddings
+
+`uairt_model_embed` sends `POST {api_root}/embeddings` with `encoding_format: float` and reads `data[0].embedding`:
+
+```c
+float v[3072];
+size_t n = 0;
+uairt_model_embed(model, "The capital of France is Paris.", NULL, 0, v, 3072, &n);
+```
+
+Options are `normalize` (`true` by default: scale to unit length here; a no-op for a provider that already normalizes) and
+`dimensions` (an integer from 1 to 65536, sent as `dimensions`; the provider returns that many values). `pooling` is refused: the
+server chooses it. A size query (`out` = NULL, `capacity` = 0) costs one request: the call fails with
+`UAIRT_ERR_INVALID_ARGUMENT` and sets `*out_count`. The reply is bounded (body size, depth, 65536 values and the length of a
+number token); a value outside the float range, a missing `data[0].embedding` or a malformed body returns `UAIRT_ERR_RUNTIME`.
+
+The same call reaches a local server or a cloud API. `ctest` covers the request and the reply against the fake server
+(`tests/test_llmserver.py`). Verified against Google AI Studio (`gemini-embedding-001`, 2026-12-06, macOS arm64): 3072 values,
+and `dimensions=768` returned 768.
 
 ## Modular MAX (`max serve`), untested
 

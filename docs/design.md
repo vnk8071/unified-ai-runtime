@@ -295,6 +295,11 @@ Cloud APIs use the same backend: `llmserver` takes a `provider` (or a `base_url`
 `image`/`audio` options of `uairt_model_complete`, so the public ABI did not change. An application picks local or cloud by engine
 options alone. Verification for a cloud model is a direct request to the same endpoint, not a device run.
 
+Embeddings are a third optional capability, `uairt_embed_api` (`embed`), appended after `text` and read under the same
+`struct_size` rule. The public call `uairt_model_embed` returns one vector per text, with `normalize` and `pooling` as
+backend options; `llamacpp` serves GGUF embedding models and `llmserver` an OpenAI-compatible `/embeddings` endpoint, so
+local and cloud embeddings share one call.
+
 ## Not in v1
 
 Asynchronous execution, dynamic shapes, per-channel quantization, profiling hooks,

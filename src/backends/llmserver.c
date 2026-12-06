@@ -4,9 +4,10 @@
  * Groq, OpenRouter, DeepSeek, Mistral, a self-hosted gateway) that speaks the OpenAI chat completions API over HTTP
  * with libcurl. The `provider` option names a cloud API; the `image` and `audio` options send media to multimodal
  * models. It never starts or installs a server. A model is a model name; it has no tensors and no sessions, only the
- * text API (uairt_model_complete).
+ * text and embedding APIs (uairt_model_complete, /embeddings via uairt_model_embed).
  */
 #include <errno.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
@@ -41,6 +42,9 @@
 #define OPTION_SYSTEM "system"
 #define OPTION_IMAGE "image"
 #define OPTION_AUDIO "audio"
+#define OPTION_NORMALIZE "normalize"
+#define OPTION_DIMENSIONS "dimensions"
+#define OPTION_POOLING "pooling"
 
 #define URL_MAX 256
 #define KEY_MAX 256
@@ -53,6 +57,7 @@
 #define JSON_MAX_DEPTH 64
 #define MEDIA_MAX 16
 #define MEDIA_FILE_MAX (20u << 20)
+#define EMBEDDING_MAX 65536
 
 static const uairt_host_api* g_host;
 
@@ -588,7 +593,7 @@ static uairt_status perform(const engine_t* engine, const char* path, const char
   struct curl_slist* headers = NULL;
   if (body) {
     headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = curl_slist_append(headers, "Accept: text/event-stream");
+    headers = curl_slist_append(headers, r->stream ? "Accept: text/event-stream" : "Accept: application/json");
   }
   if (engine->api_key[0]) {
     char auth[KEY_MAX + 32];
@@ -716,6 +721,31 @@ static bool parse_real(const char* text, double min, double max, bool min_open, 
     return false;
   }
   *out = text;
+  return true;
+}
+
+/* Reads a JSON number at `c`, leaving `c` after the token. Rejects tokens of 64 bytes or more and non-finite values. */
+static bool parse_number(cursor_t* c, double* out) {
+  skip_ws(c);
+  const char* start = c->p;
+  while (c->p < c->end && !strchr(",]} \t\r\n", *c->p)) {
+    ++c->p;
+  }
+  size_t n = (size_t)(c->p - start);
+  if (n == 0 || n >= 64) {
+    return false;
+  }
+  char text[64];
+  memcpy(text, start, n);
+  text[n] = '\0';
+  if (!is_json_number(text)) {
+    return false;
+  }
+  double value = strtod(text, NULL);
+  if (!isfinite(value) || fabs(value) > FLT_MAX) {
+    return false;
+  }
+  *out = value;
   return true;
 }
 
@@ -1482,6 +1512,171 @@ static const uairt_text_api kText = {
     .complete = complete,
 };
 
+/* POST {api_root}/embeddings: one text in, the server's first embedding out. */
+static uairt_status embed(
+    void* handle,
+    const char* text,
+    const uairt_option* options,
+    size_t num_options,
+    float* out,
+    size_t capacity,
+    size_t* out_count) {
+  const model_t* model = handle;
+  bool normalize = true;
+  char dimensions[32] = "";
+  for (size_t i = 0; i < num_options; ++i) {
+    const char* key = options[i].key;
+    const char* value = options[i].value ? options[i].value : "";
+    if (strcmp(key, OPTION_NORMALIZE) == 0) {
+      if (strcmp(value, "true") == 0 || strcmp(value, "1") == 0) {
+        normalize = true;
+      } else if (strcmp(value, "false") == 0 || strcmp(value, "0") == 0) {
+        normalize = false;
+      } else {
+        fail("invalid value '%s' for option 'normalize'", value);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+    } else if (strcmp(key, OPTION_DIMENSIONS) == 0) {
+      long value_long = 0;
+      if (!parse_long(value, 1, EMBEDDING_MAX, &value_long)) {
+        fail("%s must be an integer from 1 to %d, got '%s'", OPTION_DIMENSIONS, EMBEDDING_MAX, value);
+        return UAIRT_ERR_INVALID_ARGUMENT;
+      }
+      snprintf(dimensions, sizeof(dimensions), "%ld", value_long);
+    } else if (strcmp(key, OPTION_POOLING) == 0) {
+      fail("pooling is chosen by the server; remove the option");
+      return UAIRT_ERR_INVALID_ARGUMENT;
+    } else {
+      fail("unknown option '%s'", key);
+      return UAIRT_ERR_INVALID_ARGUMENT;
+    }
+  }
+
+  buf_t body = {0};
+  bool ok = buf_puts(&body, "{\"model\":") && json_string(&body, model->name) && buf_puts(&body, ",\"input\":") &&
+            json_string(&body, text);
+  if (ok && dimensions[0]) {
+    ok = buf_puts(&body, ",\"dimensions\":") && buf_puts(&body, dimensions);
+  }
+  ok = ok && buf_puts(&body, ",\"encoding_format\":\"float\"}");
+  if (!ok) {
+    buf_free(&body);
+    return UAIRT_ERR_OUT_OF_MEMORY;
+  }
+
+  request_t r = {.stream = false, .body_max = MODELS_BODY_MAX};
+  uairt_status status = perform(model->engine, "/embeddings", body.data, &r);
+  if (status != UAIRT_OK) {
+    request_free(&r);
+    buf_free(&body);
+    return status;
+  }
+
+  cursor_t root = {r.body.data ? r.body.data : "", r.body.data ? r.body.data + r.body.len : ""};
+  cursor_t data, item, emb;
+  bool shape = obj_find(root, "data", &data) && value_is(data, '[') && arr_at(data, 0, &item) &&
+               obj_find(item, "embedding", &emb) && value_is(emb, '[');
+  size_t n = 0;
+  bool too_many = false;
+  if (shape) {
+    cursor_t c = emb;
+    skip_ws(&c);
+    ++c.p; /* the '[' */
+    skip_ws(&c);
+    if (c.p < c.end && *c.p != ']') {
+      for (;;) {
+        double value = 0.0;
+        if (!parse_number(&c, &value)) {
+          shape = false;
+          break;
+        }
+        if (n == EMBEDDING_MAX) {
+          too_many = true;
+          break;
+        }
+        ++n;
+        skip_ws(&c);
+        if (c.p >= c.end) {
+          shape = false;
+          break;
+        }
+        if (*c.p == ',') {
+          ++c.p;
+          continue;
+        }
+        if (*c.p == ']') {
+          break;
+        }
+        shape = false;
+        break;
+      }
+    }
+  }
+  if (too_many) {
+    fail("embedding from the server has more than %d values", EMBEDDING_MAX);
+    status = UAIRT_ERR_RUNTIME;
+    goto done;
+  }
+  if (!shape || n == 0) {
+    fail("unexpected reply from %s (no data[0].embedding)", model->engine->api_root);
+    status = UAIRT_ERR_RUNTIME;
+    goto done;
+  }
+
+  *out_count = n;
+  if (capacity < n) {
+    fail("embedding buffer too small: %zu values needed", n);
+    status = UAIRT_ERR_INVALID_ARGUMENT;
+    goto done;
+  }
+
+  /* Second pass over the same, already validated, bytes. */
+  cursor_t c = emb;
+  skip_ws(&c);
+  ++c.p;
+  for (size_t i = 0; i < n; ++i) {
+    double value = 0.0;
+    if (!parse_number(&c, &value)) {
+      fail("unexpected reply from %s (no data[0].embedding)", model->engine->api_root);
+      status = UAIRT_ERR_RUNTIME;
+      goto done;
+    }
+    out[i] = (float)value;
+    if (i + 1 < n) {
+      skip_ws(&c);
+      if (c.p < c.end && *c.p == ',') {
+        ++c.p;
+      }
+    }
+  }
+
+  if (normalize) {
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      sum += (double)out[i] * (double)out[i];
+    }
+    sum = sqrt(sum);
+    if (sum > 0.0) {
+      float scale = (float)(1.0 / sum);
+      for (size_t i = 0; i < n; ++i) {
+        out[i] *= scale;
+      }
+    }
+  }
+  status = UAIRT_OK;
+
+done:
+  request_free(&r);
+  buf_free(&body);
+  return status;
+}
+
+static const uairt_embed_api kEmbed = {
+    .struct_size = sizeof(uairt_embed_api),
+    .abi_version = UAIRT_EMBED_ABI_VERSION,
+    .embed = embed,
+};
+
 static const uairt_backend_api kApi = {
     .struct_size = sizeof(uairt_backend_api),
     .abi_version = UAIRT_BACKEND_ABI_VERSION,
@@ -1497,6 +1692,7 @@ static const uairt_backend_api kApi = {
     .output_info = io_info,
     .run = run,
     .text = &kText,
+    .embed = &kEmbed,
 };
 
 UAIRT_API const uairt_backend_api* UAIRT_BACKEND_ENTRY(const uairt_host_api* host) {

@@ -71,6 +71,9 @@ uairt_session_append(session, tokens, count);
 uairt_session_logits(session, logits, vocab, &n);        /* pick a token, append it, repeat */
 ```
 
+Engine options: `n_gpu_layers` (default 99; `0` stays on the CPU), `device` (one llama.cpp device by name, see above) and `mmproj`
+(a multimodal projector, see [Images and audio](#images-and-audio)).
+
 `examples/llm_generate.c` is a complete greedy generator. From Python: `uairt.AutoModel.from_file("model.gguf",
 device="gpu")`, then `model.generate(prompt, max_tokens=..., temperature=..., top_k=..., top_p=..., seed=...)`, or
 `model.tokenize`, `model.session()` and `session.logits()` for your own loop (`examples/python/llm_generate.py`).
@@ -78,14 +81,14 @@ device="gpu")`, then `model.generate(prompt, max_tokens=..., temperature=..., to
 ### Text completion
 
 `uairt_model_complete` takes a prompt and streams the answer to a callback, with the same options as the [llmserver](llmserver.md)
-backend (`max_tokens`, `temperature`, `top_p`, `seed`, `system`), so a program can switch between this backend and a server by
-changing the backend name. `examples/llm_complete.c` runs it: `llm_complete libuairt_backend_llamacpp.so llamacpp model.gguf "Name three colors." max_tokens=40`.
+backend (`max_tokens`, `temperature`, `top_p`, `seed`, `system`), plus `n_ctx` (the completion context size) and `image` / `audio`
+(see [Images and audio](#images-and-audio)), so a program can switch between this backend and a server by changing the backend name. `examples/llm_complete.c` runs it: `llm_complete libuairt_backend_llamacpp.so llamacpp model.gguf "Name three colors." max_tokens=40`.
 
 - The prompt goes in as a user message (plus `system`, if given) through the model's own chat template; a model without one gets the
   plain prompt. A template that llama.cpp's `llama_chat_apply_template` cannot apply returns `UAIRT_ERR_UNSUPPORTED`; use sessions
   and format the prompt yourself.
 - With no `temperature`, or `temperature=0`, decoding is greedy. Above 0 it samples (`top_p`, then temperature, with `seed`; no seed
-  means a random one). Generation stops at an end-of-generation token, at `max_tokens`, or when the 2048-token context is full. A prompt
+  means a random one). Generation stops at an end-of-generation token, at `max_tokens`, or when the context is full. A prompt
   that does not fit the context returns `UAIRT_ERR_INVALID_ARGUMENT` before any work.
 - Each call builds its own context, so it keeps no history between calls and loads the prompt again every time. It does not touch
   sessions you have open. Pieces handed to the callback never end inside a UTF-8 character.
@@ -110,6 +113,58 @@ changing the backend name. `examples/llm_complete.c` runs it: `llm_complete libu
 - llama.cpp's logging is silenced except errors.
 - Sessions are independent: each has its own KV cache and context memory (about `n_ctx` times the model's per-token cache).
 
+## Embeddings
+
+`uairt_model_embed` returns one embedding per call:
+
+```c
+float v[4096];
+size_t n = 0;
+uairt_model_embed(model, "The capital of France is Paris.", NULL, 0, v, 4096, &n);   /* v[0..n) */
+```
+
+Options are `normalize` (`true` by default: scale to unit length; `false` keeps the model's values) and `pooling` (`mean`, `cls`
+or `last`; the default is the model's own). A generative model with no pooling needs `pooling=`; otherwise the call returns
+`UAIRT_ERR_UNSUPPORTED` and names the pooling. The context is the text's tokens, so the text may be at most the model's training
+context, and the whole text is one sequence: one text per call. To ask for the size first, pass `out` = NULL and `capacity` = 0;
+the call fails with `UAIRT_ERR_INVALID_ARGUMENT` and sets `*out_count` to the dimension.
+
+`examples/llm_embed.c` runs it:
+`build/llm_embed build/libuairt_backend_llamacpp.so llamacpp Qwen3-Embedding-0.6B-Q8_0.gguf "The capital of France is Paris."`.
+
+`ctest` compares with llama.cpp's own `llama-embedding` (`llamacpp_embed_vs_llama_embedding`; set `UAIRT_LLAMACPP_EMBED_MODEL` to
+a GGUF embedding model before configuring). Verified on an Apple M5 with Qwen3-Embedding-0.6B Q8_0: the max absolute difference was
+0.0 against `llama-embedding` on both the CPU (`n_gpu_layers=0`) and Metal.
+
+## Images and audio
+
+A multimodal model needs its projector next to the text model: give the `.gguf` projector with the `mmproj` engine option, in the
+engine that loads the model (the projector belongs to the engine, so use one engine per multimodal model). Then
+`uairt_model_complete` takes two more options:
+
+- `image`: a local image file in a format stb_image reads (PNG, JPEG, GIF, BMP, ...), or a `data:image/...;base64,` URI. URLs
+  are refused: the plugin has no network.
+- `audio`: a local `.wav`, `.mp3` or `.flac` file.
+
+Both may repeat, at most 16 in total per call, and each is at most 20 MiB. Media must be a regular file (a directory or FIFO is
+refused). One marker per input is placed directly before the prompt, in the order the options are given, as `llama-mtmd-cli` does.
+The projector decides the image resolution: its own image-token limit is used, and the session batch is sized to hold the largest
+chunk automatically. The context is the `n_ctx` completion option when given, else `max(2048, prompt tokens + max_tokens)`, where the
+prompt tokens include the media and an unset `max_tokens` counts as 256, capped at the model's training context; a prompt that does not fit is an error.
+
+The reserved marker string must not appear in the prompt or the system message. A model loaded without `mmproj` returns
+`UAIRT_ERR_UNSUPPORTED` for any media; a projector that does not take images or audio returns `UAIRT_ERR_UNSUPPORTED` for that
+kind; a file that cannot be read is `UAIRT_ERR_IO`, and one that is too large or does not decode is `UAIRT_ERR_INVALID_ARGUMENT`.
+
+```bash
+build/llm_complete build/libuairt_backend_llamacpp.so llamacpp model.gguf "What is in this picture?" image=cat.jpg engine.mmproj=mmproj.gguf
+```
+
+`ctest` compares the answer with `llama-mtmd-cli` (`llamacpp_vision_vs_mtmd_cli`; set `UAIRT_LLAMACPP_VLM_MODEL` and
+`UAIRT_LLAMACPP_MMPROJ` before configuring). Verified on an Apple M5 with SmolVLM-256M-Instruct Q8_0 and its Q8_0 mmproj: the
+same text as `llama-mtmd-cli` (`--no-jinja`, greedy), and a data URI of the image gives the same answer as the file. Audio is
+untested: no audio projector was run.
+
 ## Chat models (for example Gemma 4)
 
 UAIRT does not apply chat templates: the application builds the prompt the way the model expects and stops on its end-of-turn
@@ -132,7 +187,8 @@ with uairt.AutoModel.from_file("gemma-4-E2B_q4_0-it.gguf", device="gpu") as mode
   bundle, for example Ollama's `gemma4:e2b`, carries the vision and audio towers (`v.*`, `a.*`, `mm.*`) next to the text weights
   and fails with `wrong number of tensors; expected 2012, got 601`. Use the model vendor's text GGUF, which ships the image and audio
   parts as a separate `mmproj` file, for example Google's `google/gemma-4-E2B-it-qat-q4_0-gguf` on Hugging Face. UAIRT loads
-  the text model only; images and audio are not supported.
+  the text model; pass that projector with the `mmproj` engine option and use the `image` and `audio` completion options to send
+  media (see [Images and audio](#images-and-audio)).
 
 ## Check
 

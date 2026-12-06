@@ -3,6 +3,16 @@
 
 ## Unreleased
 
+### Added (embeddings and local multimodal input)
+- `uairt_model_embed` in the public C API (appended to `uairt_backend_api`; a plugin adds `uairt_embed_api` after `text`), Python
+  `Model.embed`, and `examples/llm_embed.c`.
+- `llamacpp` embeddings: `normalize` and `pooling` options, one text per call, with a size query.
+- `llmserver` embeddings: `POST {api_root}/embeddings` with `normalize` (applied locally) and `dimensions`; `pooling` is refused, and a reply with
+  numbers outside the float range is refused with `UAIRT_ERR_RUNTIME`.
+- `llamacpp` image and audio input through a projector: the `mmproj` engine option and the `image`, `audio` and `n_ctx` completion
+  options. Media must be regular files (a directory or FIFO is refused); the projector's own image-token limit is used.
+- README section "AI capabilities", task by task, with the backends that do it and what was verified.
+
 ### Added (cloud APIs and multimodal input in `llmserver`)
 - `llmserver` engine option `provider` picks a cloud API that speaks the OpenAI chat completions API: `openai`, `groq`,
   `openrouter`, `deepseek`, `mistral`, `anthropic` or `gemini`. Without a key option the key comes from the provider's usual
@@ -19,6 +29,12 @@
 - An API key is refused over `http://` unless the host is loopback, and a `base_url` with credentials is refused without echoing it.
 - HTTP 408 and 429 return `UAIRT_ERR_RUNTIME` instead of `UAIRT_ERR_INVALID_ARGUMENT`.
 - A listed model id `models/<name>` (Google) matches `<name>`, and errors wrapped in a JSON array are read.
+- `llamacpp` completions size the context to the prompt and `max_tokens` (minimum 2048, as before).
+- `llm_complete` is also built with the llama.cpp backend.
+
+### Fixed
+- `examples/llm_complete.c` and `examples/llm_embed.c` now pass `engine.*` options to `llamacpp` too (before, they were dropped),
+  so `engine.n_gpu_layers=0` and `engine.mmproj=...` work on the command line.
 
 ## 0.2.1 (2026-11-14)
 

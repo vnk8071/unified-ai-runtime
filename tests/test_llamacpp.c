@@ -148,14 +148,15 @@ static void test_complete(uairt_model* model) {
   CHECK(uairt_model_complete(model, NULL, NULL, 0, collect, &a) == UAIRT_ERR_INVALID_ARGUMENT);
   CHECK(uairt_model_complete(model, "hi", NULL, 0, NULL, &a) == UAIRT_ERR_INVALID_ARGUMENT);
 
-  /* A prompt that does not fit the 2048-token context is refused before any work. */
+  /* A prompt that does not fit the requested context is refused before any work. */
+  uairt_option tiny_ctx = {"n_ctx", "16"};
   size_t big_len = 20000;
   char* big = malloc(big_len + 1);
   for (size_t k = 0; k < big_len; ++k) {
     big[k] = k % 2 ? ' ' : 'a';
   }
   big[big_len] = '\0';
-  CHECK(complete_with(model, big, NULL, 0, &a, 0) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(complete_with(model, big, &tiny_ctx, 1, &a, 0) == UAIRT_ERR_INVALID_ARGUMENT);
   CHECK(strstr(uairt_last_error(), "context") != NULL);
   free(big);
 }
@@ -174,6 +175,89 @@ static void test_model(const char* model_path) {
   CHECK(uairt_model_num_inputs(model) == 0 && uairt_model_num_outputs(model) == 0);
   CHECK(uairt_model_run(model, NULL, 0, NULL, 0) == UAIRT_ERR_UNSUPPORTED);
   test_complete(model);
+
+  /* Embeddings: a generative model has no pooling, so the default is refused; pooling=mean works. */
+  {
+    size_t n = 0;
+    uairt_status s = uairt_model_embed(model, "hello", NULL, 0, NULL, 0, &n);
+    CHECK(s == UAIRT_ERR_UNSUPPORTED || (s == UAIRT_ERR_INVALID_ARGUMENT && n > 0));
+    if (s == UAIRT_ERR_UNSUPPORTED) {
+      CHECK(strstr(uairt_last_error(), "pooling") != NULL);
+    }
+
+    uairt_option mean = {"pooling", "mean"};
+    n = 0;
+    CHECK(uairt_model_embed(model, "hello", &mean, 1, NULL, 0, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+    CHECK(n > 0);
+    size_t dim = n;
+    float* vec = malloc(dim * sizeof(float));
+    CHECK(uairt_model_embed(model, "hello", &mean, 1, vec, dim - 1, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+    CHECK(n == dim);
+    CHECK(uairt_model_embed(model, "hello", &mean, 1, vec, dim, &n) == UAIRT_OK);
+    double sq = 0.0;
+    for (size_t i = 0; i < dim; ++i) {
+      sq += (double)vec[i] * (double)vec[i];
+    }
+    CHECK(fabs(sq - 1.0) < 1e-3);
+
+    uairt_option raw[] = {{"pooling", "mean"}, {"normalize", "false"}};
+    CHECK(uairt_model_embed(model, "hello", raw, 2, vec, dim, &n) == UAIRT_OK);
+    int nonzero = 0;
+    for (size_t i = 0; i < dim; ++i) {
+      if (vec[i] != 0.0f) {
+        nonzero = 1;
+        break;
+      }
+    }
+    CHECK(nonzero);
+    free(vec);
+
+    uairt_option none = {"pooling", "none"};
+    uairt_option maybe = {"normalize", "maybe"};
+    uairt_option foo = {"foo", "1"};
+    CHECK(uairt_model_embed(model, "hello", &none, 1, NULL, 0, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+    CHECK(uairt_model_embed(model, "hello", &maybe, 1, NULL, 0, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+    CHECK(uairt_model_embed(model, "hello", &foo, 1, NULL, 0, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+  }
+
+  /* Media options without a projector: syntax errors first, then the mmproj error. */
+  {
+    collector_t a;
+    uairt_option url = {"image", "https://example.com/a.png"};
+    CHECK(complete_with(model, "describe", &url, 1, &a, 0) == UAIRT_ERR_INVALID_ARGUMENT);
+
+    uairt_option ogg = {"audio", "x.ogg"};
+    CHECK(complete_with(model, "describe", &ogg, 1, &a, 0) == UAIRT_ERR_INVALID_ARGUMENT);
+
+    uairt_option file = {"image", model_path};
+    CHECK(complete_with(model, "describe", &file, 1, &a, 0) == UAIRT_ERR_UNSUPPORTED);
+    CHECK(strstr(uairt_last_error(), "mmproj") != NULL);
+
+    uairt_option marker_img = {"image", model_path};
+    CHECK(complete_with(model, "look at <__media__>", &marker_img, 1, &a, 0) == UAIRT_ERR_INVALID_ARGUMENT);
+
+    uairt_option many[17];
+    for (int k = 0; k < 17; ++k) {
+      many[k].key = "image";
+      many[k].value = model_path;
+    }
+    CHECK(complete_with(model, "describe", many, 17, &a, 0) == UAIRT_ERR_INVALID_ARGUMENT);
+  }
+
+  /* A projector path that cannot be opened fails at model load. */
+  {
+    uairt_engine* proj_engine = NULL;
+    uairt_option proj[] = {{"n_gpu_layers", "0"}, {"mmproj", "/nonexistent/mmproj.gguf"}};
+    CHECK(uairt_engine_create("llamacpp", proj, 2, &proj_engine) == UAIRT_OK);
+    if (proj_engine) {
+      uairt_model* proj_model = NULL;
+      uairt_model_source proj_source = {.struct_size = sizeof(proj_source), .path = model_path};
+      CHECK(uairt_model_load(proj_engine, &proj_source, &proj_model) == UAIRT_ERR_IO);
+      CHECK(strstr(uairt_last_error(), "mmproj") != NULL);
+      CHECK(proj_model == NULL);
+      uairt_engine_destroy(proj_engine);
+    }
+  }
 
   size_t vocab = 0;
   CHECK(uairt_model_vocab_size(model, &vocab) == UAIRT_OK && vocab > 1000);
@@ -319,10 +403,96 @@ static void test_model(const char* model_path) {
   uairt_engine_destroy(engine);
 }
 
+/* Loads a VLM with its projector and checks image input against a data URI of the same file. */
+static void test_vision(const char* model_path, const char* mmproj, const char* image_path, const char* scratch_dir) {
+  uairt_engine* engine = NULL;
+  uairt_option opts[] = {{"n_gpu_layers", "0"}, {"mmproj", mmproj}};
+  CHECK(uairt_engine_create("llamacpp", opts, 2, &engine) == UAIRT_OK);
+  if (!engine) {
+    return;
+  }
+  uairt_model_source source = {.struct_size = sizeof(source), .path = model_path};
+  uairt_model* model = NULL;
+  CHECK(uairt_model_load(engine, &source, &model) == UAIRT_OK);
+  if (!model) {
+    uairt_engine_destroy(engine);
+    return;
+  }
+
+  collector_t a;
+  uairt_option greedy[] = {{"max_tokens", "24"}, {"temperature", "0"}, {"image", image_path}};
+  CHECK(complete_with(model, "Describe this image in one sentence.", greedy, 3, &a, 0) == UAIRT_OK);
+  CHECK(a.text[0] != '\0');
+
+  uairt_option tiny[] = {{"image", image_path}, {"n_ctx", "16"}};
+  collector_t refused;
+  CHECK(complete_with(model, "Describe this image.", tiny, 2, &refused, 0) == UAIRT_ERR_INVALID_ARGUMENT);
+
+  /* A directory is not a readable image. */
+  uairt_option dir_img = {"image", scratch_dir};
+  CHECK(complete_with(model, "Describe this image.", &dir_img, 1, &refused, 0) == UAIRT_ERR_INVALID_ARGUMENT);
+
+  /* The reserved marker is refused in the system message too. */
+  uairt_option sys_marker[] = {{"image", image_path}, {"system", "you are <__media__>"}};
+  CHECK(complete_with(model, "Describe this image.", sys_marker, 2, &refused, 0) == UAIRT_ERR_INVALID_ARGUMENT);
+
+  /* A data URI of the same image gives the same answer at temperature 0. */
+  FILE* f = fopen(image_path, "rb");
+  if (f) {
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    rewind(f);
+    unsigned char* bytes = malloc((size_t)size);
+    if (bytes && fread(bytes, 1, (size_t)size, f) == (size_t)size) {
+      static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      size_t b64_len = ((size_t)size + 2) / 3 * 4;
+      char* b64 = malloc(b64_len + 1);
+      if (b64) {
+        size_t o = 0;
+        for (long i = 0; i < size; i += 3) {
+          unsigned long v = (unsigned long)bytes[i] << 16;
+          if (i + 1 < size) {
+            v |= (unsigned long)bytes[i + 1] << 8;
+          }
+          if (i + 2 < size) {
+            v |= (unsigned long)bytes[i + 2];
+          }
+          b64[o++] = kAlphabet[(v >> 18) & 63];
+          b64[o++] = kAlphabet[(v >> 12) & 63];
+          b64[o++] = (i + 1 < size) ? kAlphabet[(v >> 6) & 63] : '=';
+          b64[o++] = (i + 2 < size) ? kAlphabet[v & 63] : '=';
+        }
+        b64[o] = '\0';
+        size_t prefix_len = strlen("data:image/jpeg;base64,");
+        char* uri = malloc(prefix_len + o + 1);
+        if (uri) {
+          memcpy(uri, "data:image/jpeg;base64,", prefix_len);
+          strcpy(uri + prefix_len, b64);
+          uairt_option via_uri[] = {{"max_tokens", "24"}, {"temperature", "0"}, {"image", uri}};
+          collector_t b;
+          CHECK(complete_with(model, "Describe this image in one sentence.", via_uri, 3, &b, 0) == UAIRT_OK);
+          CHECK(strcmp(a.text, b.text) == 0);
+          free(uri);
+        }
+        free(b64);
+      }
+      free(bytes);
+    } else {
+      free(bytes);
+    }
+    fclose(f);
+  }
+
+  uairt_model_destroy(model);
+  uairt_engine_destroy(engine);
+}
+
 /* argv[1] plugin, argv[2] a writable directory. */
+/* argv[3] generative model (optional). argv[4] VLM model, argv[5] mmproj and argv[6] test image are the vision test. */
 int main(int argc, char** argv) {
-  if (argc != 3 && argc != 4) {
-    fprintf(stderr, "usage: %s <plugin> <scratch directory> [model.gguf]\n", argv[0]);
+  if (argc < 3 || argc > 7) {
+    fprintf(stderr, "usage: %s <plugin> <scratch directory> [model.gguf] [vlm_model.gguf] [mmproj.gguf] [image.jpeg]\n",
+            argv[0]);
     return 2;
   }
   CHECK(uairt_load_backend_library(argv[1]) == UAIRT_OK);
@@ -334,6 +504,8 @@ int main(int argc, char** argv) {
   CHECK(uairt_engine_create("llamacpp", &not_a_number, 1, &engine) == UAIRT_ERR_INVALID_ARGUMENT);
   uairt_option negative = {"n_gpu_layers", "-1"};
   CHECK(uairt_engine_create("llamacpp", &negative, 1, &engine) == UAIRT_ERR_INVALID_ARGUMENT);
+  uairt_option empty_mmproj = {"mmproj", ""};
+  CHECK(uairt_engine_create("llamacpp", &empty_mmproj, 1, &engine) == UAIRT_ERR_INVALID_ARGUMENT);
   uairt_option cpu = {"n_gpu_layers", "0"};
   CHECK(uairt_engine_create("llamacpp", &cpu, 1, &engine) == UAIRT_OK);
 
@@ -370,8 +542,11 @@ int main(int argc, char** argv) {
   CHECK(strstr(uairt_last_error(), "no_such_device") != NULL);
   uairt_engine_destroy(engine);
 
-  if (argc == 4) {
+  if (argc >= 4) {
     test_model(argv[3]);
+  }
+  if (argc >= 7) {
+    test_vision(argv[4], argv[5], argv[6], argv[2]);
   }
 
   if (g_failures) {

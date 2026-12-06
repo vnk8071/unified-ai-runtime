@@ -121,6 +121,12 @@ def test_closed_model_is_refused(model):
         model.complete("hi")
 
 
+@needs_plugin
+def test_embed_returns_the_server_vector(model):
+    assert model.embed("hi") == pytest.approx([0.6, 0.8])
+    assert model.embed("hi", normalize=False) == pytest.approx([3.0, 4.0])
+
+
 def test_a_backend_without_text_support_is_unsupported():
     fake_plugin = os.environ.get("UAIRT_TEST_SESSION_PLUGIN")
     if not fake_plugin:
@@ -146,3 +152,15 @@ def test_llamacpp_complete_is_greedy_and_repeatable():
         pieces = []
         model.complete("Write a long story about a dragon.", max_tokens=30, on_text=lambda p: pieces.append(p) or len(pieces) >= 3)
         assert len(pieces) == 3
+
+
+@pytest.mark.skipif(not (MODEL and LLAMA_PLUGIN), reason="set UAIRT_LLAMACPP_TEST_MODEL and UAIRT_TEST_LLAMACPP_PLUGIN")
+def test_llamacpp_embed_with_pooling():
+    if "llamacpp" not in uairt.backends():
+        uairt.load_backend_library(LLAMA_PLUGIN)
+    with uairt.Engine("llamacpp", n_gpu_layers=0) as engine, engine.load_model(MODEL) as model:
+        v = model.embed("hello", pooling="mean")
+        assert len(v) > 0 and abs(sum(x * x for x in v) - 1.0) < 1e-3
+        # normalize=False must arrive as "false" (not Python's "False"), so this returns a valid list.
+        raw = model.embed("hello", pooling="mean", normalize=False)
+        assert len(raw) == len(v) and any(x != 0 for x in raw)

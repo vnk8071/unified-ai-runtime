@@ -167,3 +167,6 @@ model_reset_run_stats = _declare_optional("uairt_model_reset_run_stats", None, c
 text_callback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
 model_complete = _declare_optional("uairt_model_complete", ctypes.c_int32, ctypes.c_void_p, ctypes.c_char_p,
                                    ctypes.POINTER(Option), ctypes.c_size_t, text_callback, ctypes.c_void_p)
+model_embed = _declare_optional("uairt_model_embed", ctypes.c_int32, ctypes.c_void_p, ctypes.c_char_p,
+                                ctypes.POINTER(Option), ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
+                                ctypes.c_size_t, c_size_p)

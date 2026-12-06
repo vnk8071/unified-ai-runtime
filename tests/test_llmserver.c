@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include <uairt/uairt.h>
 
@@ -81,6 +82,43 @@ static uairt_status load(uairt_engine* engine, const char* name, uairt_model** m
   uairt_model_source source = {.struct_size = sizeof(source), .path = name};
   *model = NULL;
   return uairt_model_load(engine, &source, model);
+}
+
+/* Reads `path` fully into a NUL-terminated buffer, or returns NULL. */
+static char* read_text(const char* path) {
+  FILE* file = fopen(path, "rb");
+  if (!file) {
+    return NULL;
+  }
+  char* data = NULL;
+  size_t len = 0;
+  size_t cap = 0;
+  char chunk[1024];
+  size_t n;
+  while ((n = fread(chunk, 1, sizeof(chunk), file)) > 0) {
+    if (len + n + 1 > cap) {
+      size_t grown = cap ? cap * 2 : 2048;
+      while (grown < len + n + 1) {
+        grown *= 2;
+      }
+      char* bigger = realloc(data, grown);
+      if (!bigger) {
+        free(data);
+        fclose(file);
+        return NULL;
+      }
+      data = bigger;
+      cap = grown;
+    }
+    memcpy(data + len, chunk, n);
+    len += n;
+  }
+  fclose(file);
+  if (!data) {
+    return NULL;
+  }
+  data[len] = '\0';
+  return data;
 }
 
 static uairt_status engine_status(const uairt_option* options, size_t n) {
@@ -447,6 +485,76 @@ static void test_complete(const char* url, const char* keyed_url, const char* ur
   uairt_engine_destroy(keyed);
 }
 
+static void test_embed(const char* url, const char* keyed_url, const char* dir) {
+  uairt_engine* engine = make_engine(url, NULL, 0);
+  uairt_model* model = NULL;
+  CHECK(load(engine, "fake-model", &model) == UAIRT_OK);
+  if (!model) {
+    uairt_engine_destroy(engine);
+    return;
+  }
+
+  /* A size query costs one request and reports the dimension. */
+  size_t n = 0;
+  CHECK(uairt_model_embed(model, "hi", NULL, 0, NULL, 0, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(n == 2);
+  float one = 0.0f;
+  CHECK(uairt_model_embed(model, "hi", NULL, 0, &one, 1, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(n == 2);
+
+  /* [3, 4] normalized on our side. */
+  float v[2] = {0.0f, 0.0f};
+  CHECK(uairt_model_embed(model, "hi", NULL, 0, v, 2, &n) == UAIRT_OK);
+  CHECK(n == 2 && fabsf(v[0] - 0.6f) < 1e-6f && fabsf(v[1] - 0.8f) < 1e-6f);
+
+  uairt_option raw[] = {{"normalize", "false"}};
+  memset(v, 0, sizeof(v));
+  CHECK(uairt_model_embed(model, "hi", raw, 1, v, 2, &n) == UAIRT_OK);
+  CHECK(n == 2 && fabsf(v[0] - 3.0f) < 1e-6f && fabsf(v[1] - 4.0f) < 1e-6f);
+
+  /* dimensions is sent as a parsed integer, so '+2' becomes a valid JSON "dimensions": 2. */
+  uairt_option dims[] = {{"dimensions", "+2"}, {"normalize", "false"}};
+  memset(v, 0, sizeof(v));
+  CHECK(uairt_model_embed(model, "probe", dims, 2, v, 2, &n) == UAIRT_OK);
+  CHECK(n == 2 && fabsf(v[0] - 1.0f) < 1e-6f && fabsf(v[1] - 2.0f) < 1e-6f);
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/last_embeddings.json", dir);
+  char* recorded = read_text(path);
+  CHECK(recorded != NULL);
+  if (recorded) {
+    CHECK(strstr(recorded, "\"dimensions\": 2") != NULL);
+    CHECK(strstr(recorded, "\"encoding_format\": \"float\"") != NULL);
+    free(recorded);
+  }
+
+  uairt_option pooling[] = {{"pooling", "mean"}};
+  uairt_option bad_dim[] = {{"dimensions", "abc"}};
+  uairt_option unknown[] = {{"foo", "1"}};
+  CHECK(uairt_model_embed(model, "hi", pooling, 1, v, 2, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(strstr(uairt_last_error(), "pooling is chosen by the server") != NULL);
+  CHECK(uairt_model_embed(model, "hi", bad_dim, 1, v, 2, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(uairt_model_embed(model, "hi", unknown, 1, v, 2, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+  CHECK(strstr(uairt_last_error(), "unknown option 'foo'") != NULL);
+
+  CHECK(uairt_model_embed(model, "bad-shape", NULL, 0, v, 2, &n) == UAIRT_ERR_RUNTIME);
+  CHECK(uairt_model_embed(model, "big", NULL, 0, v, 2, &n) == UAIRT_ERR_RUNTIME);
+  CHECK(uairt_model_embed(model, "huge", NULL, 0, v, 2, &n) == UAIRT_ERR_RUNTIME);
+
+  uairt_model_destroy(model);
+  uairt_engine_destroy(engine);
+
+  /* A 401 from the server maps to INVALID_ARGUMENT, as it already does for other calls. */
+  uairt_option no_check[] = {{"check_model", "0"}};
+  uairt_engine* keyed = make_engine(keyed_url, no_check, 1);
+  CHECK(load(keyed, "fake-model", &model) == UAIRT_OK);
+  if (model) {
+    CHECK(uairt_model_embed(model, "hi", NULL, 0, v, 2, &n) == UAIRT_ERR_INVALID_ARGUMENT);
+    CHECK(strstr(uairt_last_error(), "bad key") != NULL);
+    uairt_model_destroy(model);
+  }
+  uairt_engine_destroy(keyed);
+}
+
 static void test_unsupported_backend(const char* reference) {
   if (strcmp(reference, "-") == 0) {
     return;
@@ -477,6 +585,7 @@ int main(int argc, char** argv) {
   test_engine_options();
   test_load(argv[3], argv[4]);
   test_complete(argv[3], argv[4], argv[5], argv[6]);
+  test_embed(argv[3], argv[4], argv[6]);
   test_unsupported_backend(argv[2]);
   if (g_failures) {
     fprintf(stderr, "%d check(s) failed\n", g_failures);

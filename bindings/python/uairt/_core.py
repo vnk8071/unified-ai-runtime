@@ -131,6 +131,11 @@ def _need_complete():
         raise Unsupported(3, "this libuairt has no text completion API; upgrade the uairt package")
 
 
+def _need_embed():
+    if _lib.model_embed is None:
+        raise Unsupported(3, "this libuairt has no embedding API; upgrade the uairt package")
+
+
 def _token_array(tokens) -> np.ndarray:
     array = np.asarray(tokens)
     if array.size == 0:
@@ -456,6 +461,30 @@ class Model:
             if on_text is not None:
                 on_text(tail)
         return "".join(pieces)
+
+    def embed(self, text: str, options: Optional[Dict[str, object]] = None, **kwargs) -> List[float]:
+        """The embedding vector of `text` (backends llamacpp with an embedding model, and llmserver; others raise
+        Unsupported). Options: normalize (default true: unit length), pooling (mean, cls or last; default the model's own)."""
+        _need_embed()
+        self._ensure_open()
+        try:
+            data = text.encode()
+        except UnicodeEncodeError:
+            raise InvalidArgument(1, "text is not valid Unicode (lone surrogate)") from None
+        merged = dict(options or {})
+        merged.update(kwargs)
+        for key, value in list(merged.items()):
+            if isinstance(value, bool):
+                merged[key] = "true" if value else "false"
+        array, keep, count = _option_array(merged)
+        dimension = ctypes.c_size_t()
+        status = _lib.model_embed(self._handle, data, array, count, None, 0, ctypes.byref(dimension))
+        if dimension.value == 0:
+            _check(status)
+        buffer = (ctypes.c_float * dimension.value)()
+        size = dimension.value
+        _check(_lib.model_embed(self._handle, data, array, count, buffer, size, ctypes.byref(dimension)))
+        return list(buffer)[:dimension.value]
 
     def _ensure_open(self):
         if not self._handle:

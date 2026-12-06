@@ -181,6 +181,10 @@ static const uairt_text_api* text_of(const uairt_backend_api* api) {
   return api->struct_size >= offsetof(uairt_backend_api, text) + sizeof(api->text) ? api->text : NULL;
 }
 
+static const uairt_embed_api* embed_of(const uairt_backend_api* api) {
+  return api->struct_size >= offsetof(uairt_backend_api, embed) + sizeof(api->embed) ? api->embed : NULL;
+}
+
 static const char* missing_session_entry(const uairt_session_api* sessions) {
   if (sessions->struct_size < offsetof(uairt_session_api, is_end_of_generation)) {
     return "struct_size";
@@ -255,6 +259,11 @@ static uairt_status register_locked(uairt_backend_get_api_fn get_api) {
   const uairt_text_api* text = text_of(api);
   if (text && (text->struct_size < sizeof(*text) || text->abi_version != UAIRT_TEXT_ABI_VERSION || !text->complete)) {
     uairt_set_error("backend '%s': text API is incomplete", api->name);
+    return UAIRT_ERR_INCOMPATIBLE_MODEL;
+  }
+  const uairt_embed_api* embed = embed_of(api);
+  if (embed && (embed->struct_size < sizeof(*embed) || embed->abi_version != UAIRT_EMBED_ABI_VERSION || !embed->embed)) {
+    uairt_set_error("backend '%s': embed API is incomplete", api->name);
     return UAIRT_ERR_INCOMPATIBLE_MODEL;
   }
   for (size_t i = 0; i < g_backend_count; ++i) {
@@ -826,4 +835,26 @@ uairt_status uairt_model_complete(
     return UAIRT_ERR_UNSUPPORTED;
   }
   return text->complete(model->handle, prompt, options, num_options, callback, user_data);
+}
+
+uairt_status uairt_model_embed(
+    uairt_model* model,
+    const char* text,
+    const uairt_option* options,
+    size_t num_options,
+    float* out,
+    size_t capacity,
+    size_t* out_count) {
+  if (!model || !text || !out_count || (num_options && !options) || (capacity && !out)) {
+    uairt_set_error("invalid argument to uairt_model_embed");
+    return UAIRT_ERR_INVALID_ARGUMENT;
+  }
+  *out_count = 0;
+  const uairt_embed_api* embed = embed_of(model->api);
+  if (!embed || embed->struct_size < offsetof(uairt_embed_api, embed) + sizeof(embed->embed) ||
+      embed->abi_version != UAIRT_EMBED_ABI_VERSION || !embed->embed) {
+    uairt_set_error("backend '%s' has no embedding support", model->api->name);
+    return UAIRT_ERR_UNSUPPORTED;
+  }
+  return embed->embed(model->handle, text, options, num_options, out, capacity, out_count);
 }

@@ -243,7 +243,7 @@ UAIRT_API uairt_status uairt_session_position(const uairt_session* session, size
 UAIRT_API uairt_status uairt_session_reset(uairt_session* session);
 
 /*
- * Text completion for backends that serve a language model over text (llmserver) and return UAIRT_ERR_UNSUPPORTED
+ * Text completion for backends that serve a language model over text (llamacpp, llmserver) and return UAIRT_ERR_UNSUPPORTED
  * for the others. `callback` receives each piece of generated text (UTF-8, not NUL terminated, `len` bytes) in order;
  * returning non-zero stops the generation and the call still returns UAIRT_OK. Options are the backend's own (see its
  * page); unknown keys return UAIRT_ERR_INVALID_ARGUMENT. Not tied to a session: each call is independent.
@@ -257,6 +257,22 @@ UAIRT_API uairt_status uairt_model_complete(
     size_t num_options,
     uairt_text_callback callback,
     void* user_data);
+
+/*
+ * Embedding vector of `text` for backends that provide one (llamacpp with an embedding model, llmserver) and
+ * UAIRT_ERR_UNSUPPORTED for the others. `*out_count` is set to the dimension (0 when there is none, for example on UNSUPPORTED); when `capacity` is smaller the call
+ * fails with UAIRT_ERR_INVALID_ARGUMENT, so pass `out` = NULL and `capacity` = 0 to ask for the size. Options are the
+ * backend's own (see its page), commonly `normalize` (`true` by default: unit length) and `pooling` (`mean`, `cls`,
+ * `last`; default the model's own). Not tied to a session: each call is independent.
+ */
+UAIRT_API uairt_status uairt_model_embed(
+    uairt_model* model,
+    const char* text,
+    const uairt_option* options,
+    size_t num_options,
+    float* out,
+    size_t capacity,
+    size_t* out_count);
 
 #ifdef __cplusplus
 }
