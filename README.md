@@ -18,7 +18,7 @@
 </p>
 <p align="center"><sub>Measured with <code>scripts/bench_model.py</code> on one machine and one model, each result checked against PyTorch; green is float32, amber is half precision. Reproduce it with <a href="examples/notebooks/uairt_macos.ipynb">the macOS notebook</a>.</sub></p>
 
-One C API to run compiled AI models on QNN (Qualcomm NPUs), ONNX Runtime, TFLite, CoreML, llama.cpp (GGUF language models), TensorRT (NVIDIA GPUs), OpenVINO (Intel), NCNN (CPU and Vulkan GPUs), MNN (Alibaba), Paddle Lite (Baidu), ExecuTorch (`.pte`), whisper.cpp (speech to text), and language model servers and cloud APIs (Ollama, LM Studio, SGLang; OpenAI, Gemini, Anthropic and other OpenAI-compatible APIs).
+One C API to run compiled AI models on QNN (Qualcomm NPUs), ONNX Runtime, TFLite, CoreML, llama.cpp (GGUF language models), TensorRT (NVIDIA GPUs), DeepStream (NVIDIA video analytics), OpenVINO (Intel), NCNN (CPU and Vulkan GPUs), MNN (Alibaba), Paddle Lite (Baidu), ExecuTorch (`.pte`), whisper.cpp (speech to text), and language model servers and cloud APIs (Ollama, LM Studio, SGLang; OpenAI, Gemini, Anthropic and other OpenAI-compatible APIs).
 Write the application code once; choose the backend by name when you create an engine.
 
 ```c
@@ -268,7 +268,7 @@ backends that do it and what was verified; preparing inputs and reading outputs 
 | Text embeddings | `uairt_model_embed` | llamacpp (GGUF embedding models), llmserver (`/embeddings`) | Qwen3-Embedding-0.6B on Apple M5, equal to `llama-embedding`; Gemini `gemini-embedding-001` |
 | Speech to text | whisper.cpp backend (`uairt_model_run` on PCM) | whispercpp | `tiny.en` on Apple M5, equal to `whisper-cli` |
 | Image classification and image embeddings | `uairt_model_run` + `prepost` recipe | any tensor backend (ONNX Runtime, CoreML, TFLite, OpenVINO, NCNN, MNN, ExecuTorch, TensorRT, QNN, Paddle Lite) | classification recipe run on Apple M5 (pre-post-processing playbook, section 5.1) |
-| Object detection | `uairt_model_run` + `prepost.letterbox` and box decoding | any tensor backend | YOLO through TensorRT (`detect_tensorrt.py`); YOLOv9t through CoreML on an iPhone 12; YOLOX on an SM8850 board (TFLite) |
+| Object detection | `uairt_model_run` + `prepost.letterbox` and box decoding | any tensor backend | YOLO through TensorRT (`detect_tensorrt.py`); YOLOv9t through CoreML on an iPhone 12; YOLOX on an SM8850 board (TFLite); YOLOX through DeepStream on an RTX 5060 Ti (matches `deepstream-app`) |
 | Segmentation, depth, other tensor models | `uairt_model_run` | any tensor backend | recipes written, not run (see the playbook) |
 
 Not in UAIRT (by design): training and fine-tuning, RAG pipelines, image/video/music generation loops, audio decoding; build
@@ -293,6 +293,7 @@ Version 0.2.1, pre-1.0: the API and ABI may change. See [CHANGELOG.md](CHANGELOG
 | whisper.cpp | ggml `.bin` Whisper models; audio in (float32 PCM, 16 kHz), UTF-8 text out; CPU and Metal | Apple M5, `tiny.en`: transcript equal to `whisper-cli` on both CPU and Metal. Other models, CUDA and Vulkan untested |
 | ExecuTorch | `.pte`, tensor I/O, static shapes; CPU (XNNPACK) or whatever delegates your ExecuTorch build has | Apple M5 CPU (XNNPACK): equal to ExecuTorch's Python runtime on a small synthetic net. The experimental Metal delegate ran the same net, within 1.2e-8 of the CPU result. No NPU delegate tested |
 | TensorRT | serialized `.engine` / `.plan` (ultralytics exports load as is), static shapes; host and pinned buffers | NVIDIA GTX 1650, TensorRT 10.9; bit-identical to TensorRT's Python API. Also a Colab Tesla T4 (TensorRT 10.9.0.34 from pip): a ResNet-18 engine matched PyTorch to 1.5e-6 (FP32) and 2.6e-3 (FP16) |
+| DeepStream | an nvinfer config (`.txt`, as `deepstream-app` uses); one uint8 image in, detection boxes out; Linux only | NVIDIA RTX 5060 Ti, DeepStream 9.1 (NGC container): a YOLOX-S model matched `deepstream-app` on all 294 boxes of an 80-frame 1280x960 clip (IoU mean 0.994), 3.97 ms per run |
 
 "Verified" in this table and in the docs means a real model ran through that backend on the listed hardware and matched the
 vendor's own tool. A passing `ctest` with only the reference backend proves the core, loader and bindings, not a vendor runtime;
@@ -584,6 +585,24 @@ build/run_model --repeat 100 --pinned build/libuairt_backend_tensorrt.so tensorr
 8.1 ms to 6.4 ms on a GTX 1650. A complete detection program, with the Python binding and pinned buffers, is
 [examples/python/detect_tensorrt.py](examples/python/detect_tensorrt.py); see
 [docs/backends/tensorrt.md](docs/backends/tensorrt.md).
+
+### DeepStream (NVIDIA video analytics)
+
+DeepStream runs detection as a GStreamer pipeline around `nvinfer`, the TensorRT inference element. The `deepstream`
+backend loads an nvinfer config file, the same file `deepstream-app` uses, and returns the boxes for one uint8 image
+per run. It is Linux only and needs DeepStream installed or its NGC container:
+
+```bash
+export DEEPSTREAM_ROOT=/opt/nvidia/deepstream/deepstream
+cmake -S . -B build -DUAIRT_BUILD_DEEPSTREAM=ON && cmake --build build
+build/run_model --option width=1280 --option height=960 \
+  build/libuairt_backend_deepstream.so deepstream pgie_yolox.txt out frame.rgb
+```
+
+The first load may build the TensorRT engine and take tens of seconds; point `model-engine-file` at the engine nvinfer
+writes next to the ONNX to skip the rebuild. On an RTX 5060 Ti with DeepStream 9.1 a YOLOX-S model matched
+`deepstream-app` on every box of an 80-frame clip. [examples/deepstream/](examples/deepstream/README.md) has an
+nvinfer config and a YOLOX parser; see [docs/backends/deepstream.md](docs/backends/deepstream.md).
 
 ### QNN (Qualcomm AI Runtime)
 

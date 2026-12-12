@@ -16,6 +16,7 @@ and how to check the result. Vendor SDKs are never part of this repository
 | Paddle Lite | [paddlelite.md](paddlelite.md) | macOS (CPU, verified on an Apple M5); you build Paddle Lite |
 | MNN | [mnn.md](mnn.md) | macOS (CPU and Metal, verified on an Apple M5); built for Android, not run there |
 | TensorRT | [tensorrt.md](tensorrt.md) | Linux with an NVIDIA GPU (verified on a GTX 1650) |
+| DeepStream | [deepstream.md](deepstream.md) | Linux video analytics through an nvinfer config (verified on an RTX 5060 Ti) |
 | whisper.cpp | [whispercpp.md](whispercpp.md) | speech to text; ggml `.bin` Whisper models. Verified on macOS (CPU, Metal) |
 | ExecuTorch | [executorch.md](executorch.md) | macOS (CPU, XNNPACK); `.pte` files. Verified on macOS only |
 | llama.cpp | [llamacpp.md](llamacpp.md) | GGUF language models on the CPU, Metal, CUDA, Vulkan, OpenCL (Adreno) and the Hexagon NPU (`HTP0`). Verified on macOS (Metal, CPU), Linux x86_64 with an RTX 3060 (CUDA, Vulkan) and Windows 11 ARM64 on a Snapdragon X Elite (CPU, OpenCL, `HTP0`) |

@@ -8,6 +8,7 @@ qnn	Qualcomm AI Runtime (QAIRT)	QNN_SDK_ROOT	2.45.0	2.45.0	Windows 11 ARM64, Sna
 onnxruntime	ONNX Runtime	ONNXRUNTIME_ROOT	1.30.0	1.22.0	Linux x86_64, GTX 1650 (CUDA 12.8, cuDNN 9)	https://github.com/microsoft/onnxruntime/releases
 openvino	OpenVINO	OPENVINO_ROOT	2026.4.1	-	Ubuntu 24.04, Intel Core i9-9900K (CPU only)	https://docs.openvino.ai/
 tensorrt	TensorRT	TENSORRT_ROOT	10.9.0.34	8.5.0	Linux x86_64, GTX 1650 (CUDA 12.8)	https://developer.nvidia.com/tensorrt
+deepstream	DeepStream	DEEPSTREAM_ROOT	9.1	9.1	WSL2 x86_64, RTX 5060 Ti (container 9.1-samples-multiarch)	https://developer.nvidia.com/deepstream-sdk
 ncnn	NCNN (git submodule, BSD-3-Clause)	NCNN_ROOT	submodule	-	macOS Apple M5 (CPU, a hand-made net)	https://github.com/Tencent/ncnn
 mnn	MNN (git submodule, Apache-2.0)	MNN_ROOT	submodule	-	macOS Apple M5 (CPU and Metal, matches PyMNN)	https://github.com/alibaba/MNN
 paddlelite	Paddle Lite (you build it, Apache-2.0)	PADDLE_LITE_ROOT	v2.14-rc	-	macOS Apple M5 (CPU, byte-identical to Paddle Lite's own API)	https://github.com/PaddlePaddle/Paddle-Lite

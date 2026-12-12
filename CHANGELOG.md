@@ -3,6 +3,16 @@
 
 ## Unreleased
 
+### Added (DeepStream backend)
+- `deepstream` backend plugin (`src/backends/deepstream.c`): an nvinfer config file as the model, one uint8 image in
+  and detection boxes out, through a real DeepStream pipeline. Linux only; build with `-DUAIRT_BUILD_DEEPSTREAM=ON`.
+- `tests/test_deepstream.c` (error paths and the model description) and `tests/compare_with_deepstream.py`, which
+  matches every frame against `deepstream-app`'s KITTI dump.
+- `examples/deepstream/` with an nvinfer config and a YOLOX custom bbox parser, and
+  `examples/python/detect_deepstream.py`.
+- Backend page [docs/backends/deepstream.md](docs/backends/deepstream.md); DeepStream entry in `scripts/vendors.tsv`
+  and `scripts/doctor.sh`.
+
 ### Added (embeddings and local multimodal input)
 - `uairt_model_embed` in the public C API (appended to `uairt_backend_api`; a plugin adds `uairt_embed_api` after `text`), Python
   `Model.embed`, and `examples/llm_embed.c`.

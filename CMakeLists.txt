@@ -457,6 +457,35 @@ if(UAIRT_BUILD_TENSORRT)
   install(TARGETS uairt_backend_tensorrt LIBRARY DESTINATION lib/uairt)
 endif()
 
+option(UAIRT_BUILD_DEEPSTREAM "Build the NVIDIA DeepStream backend plugin (Linux)" OFF)
+if(UAIRT_BUILD_DEEPSTREAM)
+  set(DEEPSTREAM_ROOT "$ENV{DEEPSTREAM_ROOT}" CACHE PATH "DeepStream installation (sources/includes, lib)")
+  if(NOT DEEPSTREAM_ROOT)
+    set(DEEPSTREAM_ROOT /opt/nvidia/deepstream/deepstream)
+  endif()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(UAIRT_GST REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
+  find_path(UAIRT_DS_INCLUDE gstnvdsmeta.h HINTS ${DEEPSTREAM_ROOT}/sources/includes)
+  find_library(UAIRT_DS_META nvds_meta HINTS ${DEEPSTREAM_ROOT}/lib)
+  find_library(UAIRT_DS_GST_META nvdsgst_meta HINTS ${DEEPSTREAM_ROOT}/lib)
+  if(NOT UAIRT_DS_INCLUDE OR NOT UAIRT_DS_META OR NOT UAIRT_DS_GST_META)
+    message(FATAL_ERROR "DeepStream not found. Set DEEPSTREAM_ROOT to your DeepStream directory "
+      "(it must contain sources/includes/gstnvdsmeta.h and lib/libnvdsgst_meta.so).")
+  endif()
+  find_package(CUDAToolkit QUIET)   # some DeepStream headers include cuda_runtime_api.h
+  add_library(uairt_backend_deepstream MODULE src/backends/deepstream.c)
+  target_include_directories(uairt_backend_deepstream PRIVATE include)
+  target_include_directories(uairt_backend_deepstream SYSTEM PRIVATE ${UAIRT_DS_INCLUDE})
+  if(CUDAToolkit_FOUND)
+    target_include_directories(uairt_backend_deepstream SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  endif()
+  target_compile_definitions(uairt_backend_deepstream PRIVATE UAIRT_BUILDING_SHARED)
+  target_link_libraries(uairt_backend_deepstream PRIVATE PkgConfig::UAIRT_GST ${UAIRT_DS_GST_META} ${UAIRT_DS_META} Threads::Threads)
+  set_target_properties(uairt_backend_deepstream PROPERTIES
+    PREFIX "lib" C_VISIBILITY_PRESET hidden BUILD_RPATH "${DEEPSTREAM_ROOT}/lib")
+  install(TARGETS uairt_backend_deepstream LIBRARY DESTINATION lib/uairt)
+endif()
+
 option(UAIRT_BUILD_LLAMACPP "Build the llama.cpp backend plugin (GGUF language models)" OFF)
 if(UAIRT_BUILD_LLAMACPP)
   enable_language(CXX)
@@ -821,6 +850,21 @@ if(UAIRT_BUILD_TESTS)
       add_test(NAME tensorrt_vs_tensorrt_python COMMAND $ENV{UAIRT_TENSORRT_PYTHON}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_with_tensorrt.py
         $<TARGET_FILE:run_model> $<TARGET_FILE:uairt_backend_tensorrt> $ENV{UAIRT_TENSORRT_TEST_ENGINE})
+    endif()
+  endif()
+
+  if(UAIRT_BUILD_DEEPSTREAM)
+    add_executable(test_deepstream tests/test_deepstream.c)
+    target_link_libraries(test_deepstream PRIVATE uairt)
+    add_test(NAME deepstream_errors COMMAND test_deepstream $<TARGET_FILE:uairt_backend_deepstream>
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_deepstream.c)
+    if(BUILD_SHARED_LIBS AND DEFINED ENV{UAIRT_DEEPSTREAM_TEST_CONFIG} AND DEFINED ENV{UAIRT_DEEPSTREAM_TEST_VIDEO}
+       AND DEFINED ENV{UAIRT_DEEPSTREAM_TEST_SIZE})
+      find_package(Python3 REQUIRED COMPONENTS Interpreter)
+      add_test(NAME deepstream_vs_deepstream_app COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_with_deepstream.py $<TARGET_FILE:uairt>
+        $<TARGET_FILE:uairt_backend_deepstream> $ENV{UAIRT_DEEPSTREAM_TEST_CONFIG}
+        $ENV{UAIRT_DEEPSTREAM_TEST_VIDEO} $ENV{UAIRT_DEEPSTREAM_TEST_SIZE})
     endif()
   endif()
 

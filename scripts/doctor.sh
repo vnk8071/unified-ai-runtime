@@ -364,6 +364,17 @@ else
   vendor_hint tensorrt
 fi
 
+deepstream_root="${DEEPSTREAM_ROOT:-/opt/nvidia/deepstream/deepstream}"
+if [[ -f "$deepstream_root/sources/includes/gstnvdsmeta.h" ]]; then
+  report ok "deepstream: $deepstream_root"
+  deepstream_version=""
+  [[ -f "$deepstream_root/version" ]] && deepstream_version="$(sed -n 's/^Version: *//p' "$deepstream_root/version" | head -n1)"
+  vendor_check deepstream "$deepstream_version"
+else
+  report skip "deepstream: set DEEPSTREAM_ROOT (DeepStream SDK or container, Linux only)"
+  vendor_hint deepstream
+fi
+
 llama_root="${UAIRT_LLAMACPP_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/third_party/llama.cpp}"
 if [[ -f "$llama_root/include/llama.h" ]]; then
   report ok "llamacpp: $llama_root"

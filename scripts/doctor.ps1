@@ -207,6 +207,7 @@ if (Test-Path (Join-Path $llamaRoot 'include\llama.h')) {
     Report 'skip' 'llamacpp: run git submodule update --init --depth 1 third_party/llama.cpp (or set UAIRT_LLAMACPP_ROOT)'
 }
 Report 'skip' 'coreml: requires macOS'
+Report 'skip' 'deepstream: Linux only'
 
 if ($script:coreMissing) { exit 1 }
 exit 0

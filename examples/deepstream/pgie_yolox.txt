@@ -1,0 +1,24 @@
+# nvinfer config for YOLOX-S (raw head). Paths are relative to this file.
+# Build the parser with the g++ command in README.md.
+# model-engine-file names the engine nvinfer writes next to the ONNX, so the second load skips the build.
+[property]
+gie-unique-id=1
+gpu-id=0
+net-scale-factor=1.0
+model-color-format=1
+onnx-file=yolox_s.onnx
+model-engine-file=yolox_s.onnx_b1_gpu0_fp16.engine
+labelfile-path=coco80.txt
+batch-size=1
+network-mode=2
+num-detected-classes=80
+network-type=0
+cluster-mode=2
+maintain-aspect-ratio=0
+parse-bbox-func-name=NvDsInferParseYoloX
+custom-lib-path=./libyolox_parser.so
+
+[class-attrs-all]
+pre-cluster-threshold=0.25
+nms-iou-threshold=0.45
+topk=300

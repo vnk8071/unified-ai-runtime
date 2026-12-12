@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Vendor versions
 
-UAIRT does not ship vendor runtimes. You install them (QAIRT, ONNX Runtime, TensorRT, OpenVINO, NCNN, TFLite, Xcode), and UAIRT
+UAIRT does not ship vendor runtimes. You install them (QAIRT, ONNX Runtime, TensorRT, DeepStream, OpenVINO, NCNN, TFLite, Xcode), and UAIRT
 builds against what you installed. This page says which versions were tested, which are too old, and how to keep that
 current. The data is in [`scripts/vendors.tsv`](../scripts/vendors.tsv); `scripts/doctor.sh` and `scripts/doctor.ps1` read it.
 
